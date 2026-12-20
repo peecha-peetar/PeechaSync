@@ -207,6 +207,32 @@ def set_site_variation_target(
     _site_variation_table.save(table)
 
 
+def release_structure_links(parent_sku: str = "", site_product_id: int | None = None) -> int:
+    """لینک ساختاری محصول و متغیرهایش را برمی‌دارد.
+
+    یا کد کالا در دیتابیس نیست، یا شناسهٔ محصول روی سایت دیگر وجود ندارد.
+    """
+    parent = str(parent_sku or "").strip()
+    site_id = int(site_product_id or 0)
+    table = dict(_site_variation_table.load())
+    removed = 0
+    for key in list(table):
+        entry = table.get(key) if isinstance(table.get(key), dict) else {}
+        parent_id = int((entry or {}).get("parent_product_id") or 0)
+        text = str(key)
+        if (parent and (text == parent or text.startswith(parent + "-V"))) or (site_id and parent_id == site_id):
+            table.pop(key, None)
+            removed += 1
+    if removed:
+        _site_variation_table.save(table)
+    if parent:
+        before = _force_simple_table.load()
+        if parent in before:
+            clear_force_simple_source(parent)
+            removed += 1
+    return removed
+
+
 def clear_site_variation_target(sku: str) -> None:
     sku = str(sku or "").strip()
     if not sku:

@@ -90,13 +90,24 @@ def live_category_ids(slug_map: dict | None) -> set[int]:
     return ids
 
 
+def _category_id_is_foreign(wc_id) -> bool:
+    from sync_app.core.site_ownership import site_id_is_foreign
+
+    try:
+        return site_id_is_foreign("categories", int(wc_id))
+    except (TypeError, ValueError):
+        return False
+
+
 def _wc_id_from_slug_map(code: str, slug_map: dict) -> int | None:
     expected = dejavu_category_slug(code)
     entry = slug_map.get(expected)
-    if isinstance(entry, dict) and entry.get("id"):
+    if isinstance(entry, dict) and entry.get("id") and not _category_id_is_foreign(entry.get("id")):
         return int(entry["id"])
     for slug, item in slug_map.items():
         if extract_code_from_wc_slug(slug) == code and isinstance(item, dict) and item.get("id"):
+            if _category_id_is_foreign(item.get("id")):
+                continue
             return int(item["id"])
     return None
 
@@ -117,7 +128,7 @@ def resolve_wc_category_id(full_code, category_map=None, slug_map=None) -> int |
             return live_id
 
     wc_id = category_map.get(code)
-    if wc_id:
+    if wc_id and not _category_id_is_foreign(wc_id):
         return int(wc_id)
     return None
 

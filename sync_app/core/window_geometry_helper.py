@@ -95,53 +95,23 @@ def save_window_geometry(widget, config):
     return cfg
 
 
-# نسخه‌هایِ ۲.۳۰.۱۵۵ تا ۲.۳۰.۱۶۳ (باگِ مکانیزمش در ۲.۳۰.۱۶۳ رفع شد، ولی
-# دیتایِ ذخیره‌شده‌یِ قبلی همچنان خراب می‌مونه) هر بار موقعِ نمایشِ اولیه
-# Maximized رو خودکار پاک می‌کردن — یعنی APP_WINDOW_MAXIMIZED که هنگامِ
-# بستنِ برنامه ذخیره می‌شه، برایِ کاربرهایِ همون بازه همیشه False ذخیره
-# شده، صرف‌نظر از اینکه واقعاً چی می‌خواستن. این کلید فقط یک‌بار (بعدِ این
-# نسخه) به‌جایِ اعتمادِ کورکورانه به آن مقدار، Maximized رو فرض می‌کنه؛
-# بعدش دیگه دست‌نمی‌زنه — انتخابِ واقعیِ کاربر از این به بعد کاملاً محترمه.
-_MAXIMIZE_HEAL_KEY = "APP_WINDOW_MAX_HEAL_164"
-
-
 def apply_window_geometry(widget, config):
-    """ geometry از config؛ خارج صفحه بود وسط """
+    """اندازهٔ بازگشت را می‌چیند. پنجره این‌جا دیده نمی‌شود؛ نمایش یک‌بار و تمام‌صفحه است."""
     cfg = config or {}
-
-    if not _has_saved_geometry(cfg):
-        widget.showMaximized()
-        return
-
-    try:
-        x = int(cfg.get("APP_WINDOW_X"))
-        y = int(cfg.get("APP_WINDOW_Y"))
-        w = int(cfg.get("APP_WINDOW_WIDTH"))
-        h = int(cfg.get("APP_WINDOW_HEIGHT"))
-    except (TypeError, ValueError):
-        widget.showMaximized()
-        return
-
-    maximized = bool(cfg.get("APP_WINDOW_MAXIMIZED"))
-
-    if not maximized and not cfg.get(_MAXIMIZE_HEAL_KEY):
-        maximized = True
+    x = y = w = h = None
+    if _has_saved_geometry(cfg):
         try:
-            from sync_app.core.secure_config_loader import save_secure_config
+            x = int(cfg.get("APP_WINDOW_X"))
+            y = int(cfg.get("APP_WINDOW_Y"))
+            w = int(cfg.get("APP_WINDOW_WIDTH"))
+            h = int(cfg.get("APP_WINDOW_HEIGHT"))
+        except (TypeError, ValueError):
+            x = y = w = h = None
 
-            healed_cfg = dict(cfg)
-            healed_cfg[_MAXIMIZE_HEAL_KEY] = True
-            save_secure_config(healed_cfg)
-        except Exception:
-            pass
-
-    if is_geometry_usable(x, y, w, h):
-        x, y, w, h = clamp_geometry(x, y, w, h)
+    if w is None or not is_geometry_usable(x, y, w, h):
+        x, y, w, h = center_on_primary(w or DEFAULT_WIDTH, h or DEFAULT_HEIGHT)
     else:
-        x, y, w, h = center_on_primary(w, h)
+        x, y, w, h = clamp_geometry(x, y, w, h)
 
     widget.setGeometry(x, y, w, h)
-    if maximized:
-        widget.showMaximized()
-    else:
-        widget.showNormal()
+    widget.setWindowState(Qt.WindowMaximized)

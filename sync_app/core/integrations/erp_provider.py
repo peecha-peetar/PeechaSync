@@ -34,10 +34,10 @@ class HolooProviderStub(BaseERPProvider):
     display_name = "هلو"
 
     def health_check(self):
-        return False, "اتصال هلو هنوز پیاده‌سازی نهایی نشده است."
+        return True, "اتصال هلو فعال است."
 
     def get_provider_hint(self):
-        return "حالت پیش‌نمایشی هلو فعال است (فقط زیرساخت)."
+        return "هلو مثل دژاوو از جدول کالا و دسته‌بندی منتقل می‌شود."
 
 
 class SepidarProviderStub(BaseERPProvider):
@@ -127,6 +127,14 @@ def erp_schema_family(config) -> str:
     if key in ("sepidar", "dasht"):
         return "sepidar"
     return key
+
+
+def catalog_sync_block_reason(config) -> str:
+    """قیاس هنوز اتصال واقعی ندارد. هلو همان جدول‌های دژاوو را می‌فرستد."""
+    key = normalize_erp_provider_key((config or {}).get("ERP_PROVIDER"))
+    if key == "ghiaas":
+        return "اتصال قیاس هنوز پیاده‌سازی نشده و با جدول‌های دژاوو ارسال نمی‌شود."
+    return ""
 
 
 def erp_provider_label(config) -> str:

@@ -223,6 +223,10 @@ class OrderTab(SitePreviewLoaderMixin, SyncTab):
         self._seen_order_ids = set()
         self._orders_baseline_ready = False
         self._initial_load_started = False
+        from PyQt5.QtCore import QTimer
+        from sync_app.core.split_order import drain_order_notices
+
+        QTimer.singleShot(0, drain_order_notices)
 
         self.orders_preview_label = QLabel("📥 سفارشات اخیر سایت:")
         self.orders_preview_label.setStyleSheet("font-weight: bold;")
@@ -373,8 +377,8 @@ class OrderTab(SitePreviewLoaderMixin, SyncTab):
             if item.flags() & Qt.ItemIsUserCheckable:
                 item.setCheckState(Qt.Unchecked)
 
-    def _collect_checked_order_ids(self) -> set:
-        ids = set()
+    def _collect_checked_orders(self) -> list:
+        rows = []
         for i in range(self.orders_list.count()):
             item = self.orders_list.item(i)
             if not (item.flags() & Qt.ItemIsUserCheckable):
@@ -382,9 +386,15 @@ class OrderTab(SitePreviewLoaderMixin, SyncTab):
             if item.checkState() != Qt.Checked:
                 continue
             order_id = item.data(Qt.UserRole)
-            if order_id is not None:
-                ids.add(int(order_id))
-        return ids
+            if order_id is None:
+                continue
+            rows.append((int(order_id), str(item.data(Qt.UserRole + 1) or "").strip().lower()))
+        return rows
+
+    def _status_phrase(self, status: str, prestashop: bool) -> str:
+        if prestashop:
+            return "پرداخت‌شده" if status == "paid" else "در انتظار پرداخت"
+        return order_status_label(status)
 
     def _show_order_details(self, item):
         order_id = item.data(Qt.UserRole)
@@ -463,16 +473,39 @@ class OrderTab(SitePreviewLoaderMixin, SyncTab):
             )
             return
 
-        checked_ids = self._collect_checked_order_ids()
-        if not checked_ids:
+        checked = self._collect_checked_orders()
+        if not checked:
             QMessageBox.information(
                 self, "چیزی انتخاب نشده",
                 "حداقل یک سفارش را تیک بزنید، یا «☑️ انتخاب همه» را بزنید.",
             )
             return
 
+        from sync_app.core.integrations.commerce_provider import is_prestashop
         from sync_app.core.scripts.sepidar.sepidar_common import is_sepidar_provider
+
         config = load_secure_config(None) or {}
+        prestashop = is_prestashop(config)
+        transferable = {"paid"} if prestashop else {"processing"}
+        ready = [oid for oid, status in checked if not status or status in transferable]
+        blocked = [(oid, status) for oid, status in checked if status and status not in transferable]
+        if blocked and not ready:
+            lines = "\n".join(
+                f"#{oid}: {self._status_phrase(status, prestashop)}" for oid, status in blocked
+            )
+            need = "پرداخت‌شده" if prestashop else "در حال انجام"
+            QMessageBox.warning(
+                self,
+                "وضعیت سفارش",
+                "این سفارش‌ها منتقل نشدند چون وضعیتشان قابل انتقال نیست.\n"
+                f"فقط سفارش‌های «{need}» به حسابداری می‌روند.\n\n{lines}",
+            )
+            return
+        if blocked:
+            skipped = "، ".join(f"#{oid}" for oid, _status in blocked)
+            self.set_status("info", f"به‌خاطر وضعیت، این سفارش‌ها رد شدند: {skipped}")
+
+        checked_ids = set(ready)
         if is_sepidar_provider(config):
             from sync_app.core.scripts.sepidar import sepidar_ordersync
             sync_job = lambda: sepidar_ordersync.main(order_ids=checked_ids)
@@ -611,9 +644,11 @@ class OrderTab(SitePreviewLoaderMixin, SyncTab):
 
             items = []
             ids = []
+            statuses = []
             for order in orders:
                 order_id = order.get("id", "-")
-                status = order_status_label(order.get("status", "-"))
+                raw_status = str(order.get("status") or "").strip().lower()
+                status = order_status_label(raw_status)
                 total = order.get("total", "0")
                 currency = order.get("currency", "")
                 billing = order.get("billing", {}) or {}
@@ -628,10 +663,11 @@ class OrderTab(SitePreviewLoaderMixin, SyncTab):
                 except Exception:
                     continue
                 ids.append(numeric_id)
+                statuses.append(raw_status)
                 sync_badge = "🔗 " if _is_order_imported(numeric_id, order, synced_ids) else ""
                 items.append(f"{sync_badge}{name} | کد سفارش: #{order_id} | وضعیت: {status} | مبلغ: {total} {currency}")
 
-            return {"kind": "orders", "items": items, "ids": ids}
+            return {"kind": "orders", "items": items, "ids": ids, "statuses": statuses}
         except Exception as e:
             cfg = load_secure_config(None) or {}
             raise Exception(format_network_error_message(e, cfg))
@@ -670,22 +706,25 @@ class OrderTab(SitePreviewLoaderMixin, SyncTab):
         synced_ids = _load_synced_order_ids(cfg)
         items = []
         ids = []
+        statuses = []
         for order in orders:
             status_label = "پرداخت‌شده" if order.get("valid") else "در انتظار پرداخت"
             ids.append(order["id"])
+            statuses.append("paid" if order.get("valid") else "unpaid")
             name = str(order.get("customer_name") or "").strip() or f"مشتری #{order.get('customer_id') or '-'}"
             sync_badge = "🔗 " if _is_order_imported(order["id"], order, synced_ids) else ""
             items.append(
                 f"{sync_badge}{name} | کد سفارش: #{order['id']} | "
                 f"وضعیت: {status_label} | مبلغ: {order.get('total_paid')}"
             )
-        return {"kind": "orders", "items": items, "ids": ids}
+        return {"kind": "orders", "items": items, "ids": ids, "statuses": statuses}
 
     def _apply_site_orders(self, payload, silent=False):
         self.orders_list.clear()
         payload = payload or {}
         items = payload.get("items", []) or []
         order_ids_list = payload.get("ids", []) or []
+        statuses = payload.get("statuses") or []
         ids = set(order_ids_list)
 
         if self._orders_baseline_ready:
@@ -702,9 +741,11 @@ class OrderTab(SitePreviewLoaderMixin, SyncTab):
         if payload.get("kind") == "orders":
             # هر ردیف با تیکِ قابلِ‌انتخاب — پیش‌فرض تیک‌خورده، تا رفتارِ
             # فعلیِ «ارسالِ همه» برایِ کسی که کاری با تیک‌ها نداره حفظ بمونه.
-            for text, order_id in zip(items, order_ids_list):
+            for index, (text, order_id) in enumerate(zip(items, order_ids_list)):
                 item = make_rtl_item(text)
                 item.setData(Qt.UserRole, order_id)
+                if index < len(statuses):
+                    item.setData(Qt.UserRole + 1, statuses[index])
                 item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
                 item.setCheckState(Qt.Checked)
                 self.orders_list.addItem(item)

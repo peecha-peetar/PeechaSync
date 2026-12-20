@@ -192,15 +192,16 @@ def resolve_dimension_pairs(
 
     chain = poshak_path_chain(cache, poshak_id)
 
-    # حالت پوشاک ۲ بعدی: PoshakId_C گره مکمل مسیر است
+    # PoshakId_C فقط وقتی مسیر هنوز یک سطح دارد مکمل می‌شود.
+    # اگر سایز و رنگ هر دو روی مسیر باشند، افزودن این گره یک ویژگی تکراری
+    # می‌سازد و ووکامرس رنگ را «هر رنگ» ذخیره می‌کند.
     extra_id = _to_int(poshak_id_c)
-    if extra_id is not None and extra_id in cache:
+    if extra_id is not None and extra_id in cache and len(chain) <= 1:
         leaf_id = _to_int(poshak_id)
         extra_name = normalize_text(cache[extra_id].get("name"))
         existing_names = [normalize_text(n.get("name")) for n in chain]
         if extra_name and extra_id != leaf_id and extra_name not in existing_names:
-            if len(chain) <= 1 or extra_name != (existing_names[-1] if existing_names else ""):
-                chain.append(cache[extra_id])
+            chain.append(cache[extra_id])
 
     if not chain:
         code = _to_int(poshak_id_c)
@@ -209,6 +210,7 @@ def resolve_dimension_pairs(
         return []
 
     pairs: list[tuple[str, str]] = []
+    seen_labels: set[str] = set()
     for idx, node in enumerate(chain):
         val = normalize_text(node.get("name"))
         if not val:
@@ -216,6 +218,9 @@ def resolve_dimension_pairs(
         label = attr_label_from_pid(props, node.get("pid")) if props else ""
         if not label:
             label = labels[idx] if idx < len(labels) else f"سطح {idx + 1}"
+        if label in seen_labels:
+            continue
+        seen_labels.add(label)
         pairs.append((label, val))
     return pairs
 

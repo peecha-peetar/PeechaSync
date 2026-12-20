@@ -607,6 +607,13 @@ def _create_attribute(wcapi, attr_name, attrs_map, all_attrs):
         attrs_map.update(_build_attrs_map(all_attrs))
         attr_id = _resolve_attr_id(all_attrs, attrs_map, attr_name)
     if attr_id:
+        from sync_app.core.site_ownership import site_id_is_foreign
+
+        if site_id_is_foreign("attributes", int(attr_id)):
+            for key, value in list(attrs_map.items()):
+                if int(value or 0) == int(attr_id):
+                    attrs_map.pop(key, None)
+            return None
         key = _match_key(attr_name)
         if key:
             attrs_map[key] = attr_id
@@ -626,7 +633,12 @@ def sync_attributes_dynamic(wcapi, attributes_data_dejavu, config=None):
     }
 
     log.info(f"{_LOG} 🔍 استخراج ویژگی‌های فعلی از ووکامرس...")
-    existing_attributes = _fetch_wc_attributes(wcapi)
+    from sync_app.core.site_ownership import site_id_is_foreign
+
+    existing_attributes = [
+        attr for attr in (_fetch_wc_attributes(wcapi) or [])
+        if isinstance(attr, dict) and not site_id_is_foreign("attributes", int(attr.get("id") or 0))
+    ]
     existing_attrs_map = _build_attrs_map(existing_attributes)
 
     # نگاشت پایدار نام ERP → Woo ID (برای تطبیق حتی بعد از تغییر نام)
@@ -760,22 +772,36 @@ def sync_attributes_dynamic(wcapi, attributes_data_dejavu, config=None):
                 attr_id = None
 
         if not attr_id:
-            try:
-                attr_id = _create_attribute(
-                    wcapi, attr_name, existing_attrs_map, existing_attributes
-                )
-                if not attr_id:
+            created_id = None
+            for attempt in range(0, 6):
+                label = attr_name if attempt == 0 else f"{attr_name}-{attempt}"
+                try:
+                    created_id = _create_attribute(
+                        wcapi, label, existing_attrs_map, existing_attributes
+                    )
+                except Exception as exc:
+                    msg = f"ویژگی '{label}': {exc}"
+                    stats["errors"].append(msg)
+                    log.error(f"{_LOG} ❌ {msg}")
+                    created_id = None
+                    break
+                if created_id:
+                    if attempt:
+                        log.info(
+                            f"{_LOG} ℹ️ ویژگی «{attr_name}» مال پروفایل دیگری است — "
+                            f"ویژگی جدا «{label}» ساخته شد."
+                        )
+                    break
+                log.info(f"{_LOG} ℹ️ ویژگی «{label}» برای این پروفایل ساخته نشد — نام جدا امتحان می‌شود.")
+            if not created_id:
+                if not any(attr_name in err for err in stats["errors"]):
                     msg = f"ساخت ویژگی '{attr_name}' ناموفق بود"
                     stats["errors"].append(msg)
                     log.error(f"{_LOG} ⚠️ {msg}")
-                    continue
-                attr_created = True
-                stats["attrs_created"] += 1
-            except Exception as exc:
-                msg = f"ویژگی '{attr_name}': {exc}"
-                stats["errors"].append(msg)
-                log.error(f"{_LOG} ❌ {msg}")
                 continue
+            attr_id = created_id
+            attr_created = True
+            stats["attrs_created"] += 1
 
         if attr_id:
             claimed_attr_ids.add(int(attr_id))
@@ -849,10 +875,14 @@ def sync_attributes_dynamic(wcapi, attributes_data_dejavu, config=None):
 
 
 def main():
-    from sync_app.core.integrations.erp_provider import erp_provider_label
+    from sync_app.core.integrations.erp_provider import catalog_sync_block_reason, erp_provider_label
 
     log.info(f"{_LOG} 🚀 شروع همگام‌سازی داینامیک ویژگی‌ها...")
     config = load_secure_config(None) or {}
+    blocked = catalog_sync_block_reason(config)
+    if blocked:
+        log.error(f"🛑 {blocked}")
+        raise RuntimeError(blocked)
     erp_label = erp_provider_label(config)
     log.info(f"{_LOG} Poshakproperties — اتصال {erp_label} و فروشگاه...")
 

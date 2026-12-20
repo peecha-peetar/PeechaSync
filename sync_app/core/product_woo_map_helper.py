@@ -111,7 +111,7 @@ def save_product_woo_map(product_map: dict) -> None:
         log.warning(f"⚠️ ذخیره product_woo_map.json: {exc}")
 
 
-_PRODUCT_FIELDS = "id,status,sku,name,type,parent_id,date_created_gmt"
+_PRODUCT_FIELDS = "id,status,sku,name,type,parent_id,date_created_gmt,meta_data"
 
 
 def fetch_product_by_id(wcapi, product_id: int):
@@ -205,7 +205,9 @@ def check_mapped_product_identity(sku: str, info: dict | None, link_meta: dict |
             )
         if "wc_sku" in meta:
             rec_sku = str(meta.get("wc_sku") or "").strip()
-            if site_sku.casefold() in (rec_sku.casefold(), erp_sku.casefold()):
+            from sync_app.core.sync_utils import site_sku_matches_erp
+
+            if site_sku_matches_erp(site_sku, erp_sku) or site_sku_matches_erp(site_sku, rec_sku):
                 return True, ""
             return False, (
                 f"SKUِ محصولِ #{pid} رویِ سایت «{site_sku or '—'}» است، "
@@ -213,7 +215,9 @@ def check_mapped_product_identity(sku: str, info: dict | None, link_meta: dict |
             )
         return True, ""
 
-    if erp_sku and site_sku.casefold() == erp_sku.casefold():
+    from sync_app.core.sync_utils import site_sku_matches_erp
+
+    if site_sku_matches_erp(site_sku, erp_sku):
         return True, ""
     return False, f"محصولِ #{pid} رویِ سایت SKUِ «{site_sku or '—'}» دارد، نه «{erp_sku}»"
 
@@ -225,9 +229,15 @@ def forget_product_site_state(sku: str, product_map: dict | None = None, *, clea
     sku = str(sku or "").strip()
     if not sku:
         return
+    site_id = int((product_map or {}).get(sku) or 0)
     if product_map is not None:
         product_map.pop(sku, None)
         save_product_woo_map(product_map)
+    from sync_app.core.site_ownership import drop_variation_links_for_parent
+    from sync_app.core.structure_mismatch_override import release_structure_links
+
+    drop_variation_links_for_parent(sku)
+    release_structure_links(sku, site_id or None)
     from sync_app.core.product_woo_map_meta import clear_product_link_meta
     from sync_app.core.secure_config_loader import load_secure_config
     from sync_app.core.sync_change_cache import clear_hash_cache_entry
@@ -238,6 +248,186 @@ def forget_product_site_state(sku: str, product_map: dict | None = None, *, clea
     config = load_secure_config(None)
     clear_hash_cache_entry("products", sku, config)
     forget_transferred_images(sku, _current_platform())
+
+
+def release_deleted_catalog_links(
+    product_map: dict | None,
+    *,
+    erp_skus: set[str] | None = None,
+    live_ids: dict | None = None,
+) -> list[str]:
+    """لینک محصول و متغیر را وقتی یکی از دو طرف حذف شده باشد برمی‌دارد.
+
+    erp_skus برابر None یعنی لیست دیتابیس خوانده نشده و نباید لینکی به‌خاطر آن پاک شود.
+    live_ids برابر None یعنی لیست سایت خوانده نشده (مثلاً قطع شبکه) و حذف از سایت فرض نمی‌شود.
+    """
+    if product_map is None:
+        return []
+    from sync_app.core.site_ownership import drop_variation_links_without_articles
+
+    released: list[str] = []
+    for sku in list(product_map):
+        code = str(sku or "").strip()
+        if not code:
+            continue
+        try:
+            site_id = int(product_map.get(sku) or 0)
+        except (TypeError, ValueError):
+            site_id = 0
+        gone_from_database = erp_skus is not None and code not in erp_skus
+        gone_from_site = live_ids is not None and site_id and site_id not in live_ids
+        if not gone_from_database and not gone_from_site:
+            continue
+        reason = "از دیتابیس حذف شده" if gone_from_database else "از سایت حذف شده"
+        log.info(f"ℹ️ [{code}] {reason} — لینک محصول و متغیرهایش برداشته شد.")
+        forget_product_site_state(code, product_map)
+        released.append(code)
+    if erp_skus is not None:
+        drop_variation_links_without_articles(erp_skus)
+    return released
+
+
+def refresh_links_against_site(config: dict | None) -> tuple[list[str], bool]:
+    """بروزرسانیِ لیست: شناسه‌های لینک‌شده را با محصولاتِ زندهٔ سایت مقایسه می‌کند.
+
+    خروجی (کدهای آزادشده، آیا سایت واقعاً خوانده شد). اگر سایت خوانده نشود،
+    هیچ لینکی به‌خاطر «حذف از سایت» پاک نمی‌شود.
+    """
+    from sync_app.core.integrations.commerce_provider import build_store_api
+    from sync_app.core.scripts.sepidar.sepidar_common import is_sepidar_provider
+
+    cfg = config or {}
+    if is_sepidar_provider(cfg):
+        return [], True
+
+    try:
+        wcapi = build_store_api(cfg)
+        live_ids = fetch_live_wc_ids(wcapi, cfg)
+    except Exception as exc:
+        log.warning(f"⚠️ بررسی لینک‌ها با سایت ناموفق بود: {exc}")
+        return [], False
+    if live_ids is None:
+        return [], False
+
+    erp_skus = None
+    try:
+        from sync_app.core.sql_connection_helper import open_sql_connection
+
+        conn, _, _ = open_sql_connection(cfg, timeout=8)
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT A_Code FROM Article WHERE LEN(A_Code) >= 4")
+            erp_skus = {str(row[0]).strip() for row in cursor.fetchall() if str(row[0] or "").strip()}
+        finally:
+            conn.close()
+    except Exception as exc:
+        log.warning(f"⚠️ لیست کالاهای دیتابیس برای بررسی لینک خوانده نشد: {exc}")
+
+    product_map = load_product_woo_map()
+    released = release_deleted_catalog_links(
+        product_map, erp_skus=erp_skus, live_ids=live_ids,
+    )
+    released.extend(_release_variations_missing_on_site(wcapi, product_map))
+    return released, True
+
+
+def _variation_ids_on_site(wcapi, product_id: int) -> set[int] | None:
+    """شناسهٔ متغیرهای زندهٔ یک محصول. None یعنی سایت جواب نداد و نباید لینک پاک شود."""
+    found: set[int] = set()
+    page = 1
+    while page <= 20:
+        try:
+            resp = wcapi.get(
+                f"products/{int(product_id)}/variations",
+                params={"per_page": 100, "page": page, "_fields": "id"},
+            )
+            status = int(getattr(resp, "status_code", 200) or 200)
+        except Exception:
+            return None
+        if status in (404, 410):
+            return set()
+        if status >= 400:
+            return None
+        try:
+            data = resp.json()
+        except Exception:
+            return None
+        if not isinstance(data, list):
+            return None
+        if not data:
+            break
+        for row in data:
+            if isinstance(row, dict) and row.get("id"):
+                found.add(int(row["id"]))
+        if len(data) < 100:
+            break
+        page += 1
+    return found
+
+
+def _release_variations_missing_on_site(wcapi, product_map: dict) -> list[str]:
+    """لینک متغیر را فقط وقتی برمی‌دارد که خودِ آن متغیر دیگر روی سایت نباشد."""
+    from sync_app.core.site_ownership import drop_variation_links_missing_on_site, load_our_variation_map
+    from sync_app.core.structure_mismatch_override import list_site_variation_targets
+
+    variation_map = load_our_variation_map()
+    parent_ids: dict[int, str] = {}
+    for sku, pid in (product_map or {}).items():
+        code = str(sku or "").strip()
+        try:
+            site_id = int(pid or 0)
+        except (TypeError, ValueError):
+            continue
+        if not code or not site_id:
+            continue
+        prefix = code + "-V"
+        if any(str(key).startswith(prefix) for key in variation_map):
+            parent_ids[site_id] = code
+
+    structural = list_site_variation_targets()
+    for entry in structural.values():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            site_id = int(entry.get("parent_product_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if site_id:
+            parent_ids.setdefault(site_id, "")
+
+    live_by_parent: dict[str, set[int]] = {}
+    live_by_id: dict[int, set[int]] = {}
+    for site_id, parent_sku in parent_ids.items():
+        live = _variation_ids_on_site(wcapi, site_id)
+        if live is None:
+            continue
+        live_by_id[site_id] = live
+        if parent_sku:
+            live_by_parent[parent_sku] = live
+
+    removed = drop_variation_links_missing_on_site(live_by_parent)
+    if removed:
+        log.info(f"ℹ️ لینک {len(removed)} متغیری که روی سایت نبود برداشته شد.")
+
+    for sku, entry in structural.items():
+        if not isinstance(entry, dict):
+            continue
+        try:
+            site_id = int(entry.get("parent_product_id") or 0)
+            variation_id = int(entry.get("variation_id") or 0)
+        except (TypeError, ValueError):
+            continue
+        if site_id not in live_by_id:
+            continue
+        if variation_id in live_by_id[site_id]:
+            continue
+        code = str(sku or "").strip()
+        if not code:
+            continue
+        log.info(f"ℹ️ [{code}] متغیر #{variation_id} روی سایت نیست — لینکش برداشته شد.")
+        forget_product_site_state(code, product_map)
+        removed.append(code)
+    return removed
 
 
 def find_product_by_sku(wcapi, sku: str):
@@ -253,7 +443,7 @@ def find_product_by_sku(wcapi, sku: str):
                 "sku": sku,
                 "status": "any",
                 "per_page": 20,
-                "_fields": "id,status,sku,name,type",
+                "_fields": "id,status,sku,name,type,meta_data",
             },
         )
         data = wc_parse_json(resp, f"جستجوی SKU {sku}")
@@ -287,7 +477,7 @@ def _find_trashed_products_by_sku(wcapi, sku: str) -> list[dict]:
                 "sku": sku,
                 "status": "trash",
                 "per_page": 20,
-                "_fields": "id,status,sku,name,type",
+                "_fields": "id,status,sku,name,type,meta_data",
             },
         )
         data = wc_parse_json(resp, f"جستجوی SKU {sku} در سطل‌زباله")
@@ -389,34 +579,54 @@ def resolve_existing_product_id(wcapi, sku: str, product_map: dict | None = None
                     record_product_link_fingerprint(
                         sku, int(info["id"]), wc_sku=mapped_sku, wc_created=info.get("date_created_gmt"),
                     )
-                if mapped_sku != sku:
+                if link_meta and link_meta.get("manual") and mapped_sku != sku:
                     log.info(f"ℹ️ [{sku}] تطبیق دستی → Woo #{cached} (SKU سایت: {mapped_sku or '—'})")
                 if int(product_map.get(sku) or 0) != int(info["id"]):
                     product_map[sku] = int(info["id"])
                     save_product_woo_map(product_map)
                 return int(info["id"]), product_map
-            log.warning(
-                f"⚠️ [{sku}] لینکِ ذخیره‌شده به #{cached} دیگه معتبر نیست ({why}) — "
-                "به این محصول دست زده نمی‌شه؛ لینکِ قدیمی پاک شد و از نو بررسی می‌شه."
-            )
-            forget_product_site_state(sku, product_map)
+            else:
+                from sync_app.core.structure_mismatch_override import get_site_variation_target
 
-    hit = find_product_by_sku(wcapi, sku)
+                if get_site_variation_target(sku) or str((info or {}).get("type") or "").strip() == "variable":
+                    raise RuntimeError(
+                        f"[{sku}] به محصول متغیر #{cached} وصل است. "
+                        "کالای جدید ساخته نشد تا متغیرهای سایت دست‌نخورده بمانند."
+                    )
+                log.warning(
+                    f"⚠️ [{sku}] لینکِ ذخیره‌شده به #{cached} دیگه معتبر نیست ({why}) — "
+                    "به این محصول دست زده نمی‌شه؛ لینکِ قدیمی پاک شد و از نو بررسی می‌شه."
+                )
+                forget_product_site_state(sku, product_map)
+
+    from sync_app.core.site_sku_numbering import pick_site_sku, row_is_other_database
+
+    _chosen, hit = pick_site_sku(sku, lambda candidate: find_product_by_sku(wcapi, candidate), row_is_other_database)
     if hit and hit.get("id") and _is_active_wc_product(hit):
         pid = int(hit["id"])
+        full = fetch_product_by_id(wcapi, pid) or hit
         mapped = product_map.get(sku)
-        if mapped and int(mapped) != pid:
+        from sync_app.core.site_ownership import site_id_is_foreign
+
+        if site_id_is_foreign("products", pid):
+            hit = None
+        if hit and mapped and int(mapped) != pid:
             log.warning(
                 f"⚠️ [{sku}] تضاد SKU: فایل تطبیق → #{mapped}، "
                 f"جستجوی SKU → #{pid} — فقط #{mapped} استفاده می‌شود."
             )
             mapped_info = fetch_product_by_id(wcapi, int(mapped))
-            if mapped_info and _is_active_wc_product(mapped_info):
+            if (
+                mapped_info
+                and _is_active_wc_product(mapped_info)
+                and not site_id_is_foreign("products", int(mapped))
+            ):
                 return int(mapped), product_map
-            return None, product_map
-        product_map[sku] = pid
-        save_product_woo_map(product_map)
-        return pid, product_map
+            forget_product_site_state(sku, product_map)
+        elif hit:
+            product_map[sku] = pid
+            save_product_woo_map(product_map)
+            return pid, product_map
 
     return None, product_map
 

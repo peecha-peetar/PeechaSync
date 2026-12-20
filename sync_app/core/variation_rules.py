@@ -4,7 +4,7 @@
 - ItemArticle دارد → محصول variable
 - SKU واریانت = {A_Code}-V{PoshakId_C}
 - attribute = فقط بعدهای غیرخالی (۱ تا ۳)
-- bind موفق = bound_count >= expected_bind_count (نه همیشه ۲)
+- bind موفق = همان مقدارهای ERP روی متغیر سایت باشند (نه «هر …»)
 """
 
 from __future__ import annotations
@@ -267,27 +267,42 @@ def count_non_empty_attributes(var: dict) -> int:
 
 
 def variation_bind_satisfied(wc_variation: dict, source_var: dict | None = None) -> bool:
-    """bind کافی است اگر bound >= expected (۱ یا ۲)."""
-    expected = count_non_empty_attributes(source_var or {})
-    expected = max(1, expected)
+    """هر مقدار ERP (رنگ/سایز) باید روی متغیر سایت باشد؛ «هر …» قبول نیست."""
+    expected: list[tuple[str, str]] = []
+    if source_var:
+        for attr in source_var.get("attributes") or []:
+            if not isinstance(attr, dict):
+                continue
+            option = str(attr.get("option") or "").strip()
+            if not is_valid_bound_option(option):
+                continue
+            slug = str(attr.get("_term_slug") or "").strip()
+            expected.append((normalize_dim_value(option), normalize_dim_value(slug)))
 
-    attrs = wc_variation.get("attributes") or []
-    bound_opts = [
-        str(a.get("option") or "").strip()
-        for a in attrs
-        if isinstance(a, dict) and is_valid_bound_option(a.get("option"))
-    ]
-    meta_hits = 0
+    got: set[str] = set()
+    for attr in wc_variation.get("attributes") or []:
+        if not isinstance(attr, dict):
+            continue
+        opt = str(attr.get("option") or "").strip()
+        if is_valid_bound_option(opt):
+            got.add(normalize_dim_value(opt))
     for item in wc_variation.get("meta_data") or []:
         if not isinstance(item, dict):
             continue
         key = str(item.get("key") or "")
         val = str(item.get("value") or "").strip()
-        if key.startswith("attribute_pa_") and val:
-            meta_hits += 1
+        if key.startswith("attribute_") and is_valid_bound_option(val):
+            got.add(normalize_dim_value(val))
 
-    bound_count = max(len(bound_opts), meta_hits)
-    return bound_count >= expected
+    if expected:
+        for option, slug in expected:
+            if option in got or (slug and slug in got):
+                continue
+            return False
+        return True
+
+    expected_count = max(1, count_non_empty_attributes(source_var or {}))
+    return len(got) >= expected_count
 
 
 def parse_row_to_variation(

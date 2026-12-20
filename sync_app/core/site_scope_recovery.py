@@ -14,7 +14,7 @@ import os
 import shutil
 import time
 
-from sync_app.core.sync_utils import app_dir, _site_scope_key
+from sync_app.core.sync_utils import app_dir
 
 _SITE_SCOPE_FILES = (
     "product_woo_map.json",
@@ -43,7 +43,9 @@ _SITE_SCOPE_FILES = (
 
 
 def _sites_root() -> str:
-    return os.path.join(app_dir(), "sites")
+    from sync_app.core.user_profile import data_root
+
+    return data_root()
 
 
 def _read_marker(scope_dir: str) -> dict:
@@ -59,9 +61,16 @@ def describe_candidate(marker: dict) -> str:
     if not marker:
         return "نامشخص (این پوشه هنوز مارکر نداره — احتمالاً از قبلِ این نسخه مونده)"
     platform_fa = {"woocommerce": "ووکامرس", "prestashop": "پرستاشاپ"}.get(marker.get("platform") or "", marker.get("platform") or "؟")
-    erp_fa = {"dejavu": "دژاوو/هلو", "sepidar": "سپیدار/دشت"}.get(marker.get("erp_family") or "", marker.get("erp_family") or "؟")
+    provider = str(marker.get("erp_provider") or "").strip().lower()
+    erp_names = {"dejavu": "دژاوو", "holoo": "هلو", "sepidar": "سپیدار", "dasht": "دشت"}
+    if provider:
+        erp_fa = erp_names.get(provider, provider)
+    else:
+        erp_fa = {"dejavu": "دژاوو/هلو", "sepidar": "سپیدار/دشت"}.get(marker.get("erp_family") or "", marker.get("erp_family") or "؟")
     url = marker.get("url") or "—"
-    return f"{platform_fa} | {url} | ERP: {erp_fa}"
+    database = marker.get("database") or ""
+    db_note = f" | دیتابیس: {database}" if database else ""
+    return f"{platform_fa} | {url} | ERP: {erp_fa}{db_note}"
 
 
 def list_site_scope_candidates(*, exclude_current: bool = True) -> list[dict]:
@@ -69,7 +78,7 @@ def list_site_scope_candidates(*, exclude_current: bool = True) -> list[dict]:
     جدیدترین تغییر. خروجی: [{"hash", "dir", "file_count", "total_size",
     "newest_mtime", "marker", "label"}, ...]."""
     root = _sites_root()
-    current = _site_scope_key() if exclude_current else None
+    current = os.path.basename(os.path.normpath(app_dir())) if exclude_current else None
     out: list[dict] = []
     try:
         entries = os.listdir(root)
@@ -78,7 +87,11 @@ def list_site_scope_candidates(*, exclude_current: bool = True) -> list[dict]:
 
     for name in entries:
         scope_dir = os.path.join(root, name)
+        if name in {"shared", "profiles"} or name.startswith(("_", ".")):
+            continue
         if not os.path.isdir(scope_dir) or (exclude_current and name == current):
+            continue
+        if not os.path.isfile(os.path.join(scope_dir, "scope.json")):
             continue
         files: list[str] = []
         total_size = 0
@@ -119,7 +132,7 @@ def adopt_site_scope(candidate_dir: str) -> dict:
     تا هیچ‌وقت دیتایِ فعلی بدونِ بکاپ رونویسی نشه. پوشه‌یِ مبدأ دست‌نخورده
     می‌مونه (copy نه move) — برایِ ایمنیِ بیشتر، چون ممکنه کاربر بعداً
     بخواد دوباره امتحان کنه یا مقایسه کنه."""
-    current_dir = os.path.join(_sites_root(), _site_scope_key())
+    current_dir = app_dir()
     os.makedirs(current_dir, exist_ok=True)
 
     existing = [
@@ -128,7 +141,7 @@ def adopt_site_scope(candidate_dir: str) -> dict:
     ]
     backup_dir = None
     if existing:
-        backup_dir = os.path.join(_sites_root(), f"backup_before_adopt_{int(time.time())}")
+        backup_dir = os.path.join(current_dir, f"backup_before_adopt_{int(time.time())}")
         os.makedirs(backup_dir, exist_ok=True)
         for fn in existing:
             shutil.copy2(os.path.join(current_dir, fn), os.path.join(backup_dir, fn))

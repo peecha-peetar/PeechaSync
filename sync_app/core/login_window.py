@@ -191,21 +191,14 @@ class LoginWindow(QDialog):
         card_layout.addWidget(lbl_user)
         card_layout.addSpacing(5)
 
-        from sync_app.core.user_profile import list_profile_ids, load_last_profile_id
-
         self.username_input = QComboBox()
         self.username_input.setEditable(True)
         self.username_input.setInsertPolicy(QComboBox.NoInsert)
         self.username_input.lineEdit().setPlaceholderText("\u0646\u0627\u0645 \u06a9\u0627\u0631\u0628\u0631\u06cc \u062e\u0648\u062f \u0631\u0627 \u0648\u0627\u0631\u062f \u06a9\u0646\u06cc\u062f")
-        existing_profiles = list_profile_ids()
-        self.username_input.addItems(existing_profiles)
+        account_name = (self.config.get("APP_LOGIN_USERNAME") or "admin").strip() or "admin"
+        self.username_input.addItem(account_name)
 
-        prefill = (
-            load_last_profile_id()
-            or (self.config.get("APP_LOGIN_USERNAME") or "").strip()
-            or (existing_profiles[0] if existing_profiles else "")
-            or "admin"
-        )
+        prefill = account_name
         idx = self.username_input.findText(prefill)
         if idx >= 0:
             self.username_input.setCurrentIndex(idx)
@@ -564,9 +557,17 @@ class LoginWindow(QDialog):
         from sync_app.core.config_presets import ACTIVE_CONFIG_PRESET_ID_KEY, list_presets
         from sync_app.core.user_profile import read_profile_config_readonly
 
+        from sync_app.core.user_profile import preset_catalog
+
         username = (self.username_input.currentText() or "").strip()
         profile_cfg = read_profile_config_readonly(username) if username else {}
         presets = list_presets(profile_cfg)
+        known = {str(item.get("id") or "") for item in presets}
+        for item in preset_catalog():
+            preset_id = str(item.get("id") or "")
+            if preset_id and preset_id not in known:
+                presets.append({"id": preset_id, "title": item.get("title") or "بدون عنوان"})
+                known.add(preset_id)
 
         self.preset_input.blockSignals(True)
         self.preset_input.clear()
@@ -595,40 +596,30 @@ class LoginWindow(QDialog):
             QMessageBox.warning(self, "خطا", "نام کاربری را وارد کنید.")
             return
 
+        if selected_preset_id:
+            from sync_app.core.user_profile import activate_owner_folder
+
+            activate_owner_folder(entered_user, f"preset:{selected_preset_id}")
         activate_profile(entered_user)
         cfg = load_secure_config_after_profile()
 
         if not cfg.get("APP_LOGIN_PASSWORD"):
             initialize_new_profile_config(entered_user, entered_pass or "123456")
         else:
-            expected_user = (cfg.get("APP_LOGIN_USERNAME") or entered_user).strip()
+            expected_user = (cfg.get("APP_LOGIN_USERNAME") or "admin").strip() or "admin"
             expected_pass = str(cfg.get("APP_LOGIN_PASSWORD") or "")
-            if entered_user != expected_user or entered_pass != expected_pass:
+            if entered_user not in {expected_user, "default"} or entered_pass != expected_pass:
                 QMessageBox.warning(self, "خطا", "نام کاربری یا رمز عبور اشتباه است.")
                 return
 
-        if selected_preset_id:
-            from sync_app.core.config_presets import ACTIVE_CONFIG_PRESET_ID_KEY, apply_preset, find_preset, list_presets
-            from sync_app.core.secure_config_loader import save_secure_config
-
-            # اگه پیش‌تنظیمِ انتخاب‌شده همون پیش‌تنظیمی باشه که از قبل فعال بوده
-            # (که چون کمبو پیش‌فرض روی همون می‌مونه، حالتِ عادیِ اکثرِ ورودهاست)،
-            # نباید دوباره اسنپ‌شاتِ ذخیره‌شده‌ش رو روی کانفیگ بریزیم — وگرنه هر
-            # تغییری که با دکمه‌ی سادهٔ «ذخیره» تویِ تبِ تنظیمات ذخیره شده (و هنوز
-            # داخلِ خودِ پیش‌تنظیم آپدیت نشده) با اسنپ‌شاتِ قدیمی پاک می‌شه.
-            already_active_id = str(cfg.get(ACTIVE_CONFIG_PRESET_ID_KEY) or "")
-            if selected_preset_id != already_active_id:
-                presets = list_presets(cfg)
-                preset = find_preset(presets, selected_preset_id)
-                if preset is not None:
-                    new_cfg = apply_preset(cfg, preset)
-                    new_cfg[ACTIVE_CONFIG_PRESET_ID_KEY] = selected_preset_id
-                    save_secure_config(new_cfg)
-
         save_last_profile_id(entered_user)
-        if callable(self.on_login_success):
-            self.on_login_success()
-        self.accept()
+        # فرم ورود قبل از ساختن فرم اصلی بسته می‌شود تا هر دو با هم روی صفحه نمانند.
+        self.hide()
+        try:
+            if callable(self.on_login_success):
+                self.on_login_success()
+        finally:
+            self.accept()
 
     def closeEvent(self, event):
         if self._check_thread is not None and self._check_thread.isRunning():

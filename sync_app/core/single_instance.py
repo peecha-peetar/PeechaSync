@@ -42,12 +42,12 @@ class SafeConsoleHandler(logging.StreamHandler):
 def _single_instance_log_path():
     """لاگ در AppData — نه Program Files (بدون دسترسی نوشتن)."""
     try:
-        from sync_app.core.sync_utils import app_path
+        from sync_app.core.user_profile import shared_dir
 
-        return app_path("single_instance.log")
+        return os.path.join(shared_dir(), "single_instance.log")
     except Exception:
         base = os.getenv("LOCALAPPDATA") or os.path.expanduser("~")
-        folder = Path(base) / "PeechaSync" / "default"
+        folder = Path(base) / "PeechaSync" / "shared"
         folder.mkdir(parents=True, exist_ok=True)
         return str(folder / "single_instance.log")
 

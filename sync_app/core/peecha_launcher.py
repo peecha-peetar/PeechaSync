@@ -3504,112 +3504,51 @@ class _LoadingSplash(QWidget):
         super().show()
 
 
-def _present_startup_window(window, label: str) -> None:
-    # باید همین اول، قبل از هر move()ای، خونده بشه — چون move() رویِ یه
-    # پنجره‌یِ Maximized خودِ Qt رو مجبور می‌کنه فلگِ Maximized رو پاک کنه
-    # (نمی‌شه هم Maximized بود هم به یه مختصاتِ دلخواه منتقل شد). قبلاً این
-    # مقدار بعد از move() خونده می‌شد و همیشه False درمی‌اومد — دقیقاً باگِ
-    # «برنامه تمام‌صفحه باز نمی‌شه».
-    was_maximized = bool(window.windowState() & Qt.WindowMaximized)
+def _present_startup_window(window, label: str, *, maximized: bool = False) -> None:
+    """هر پنجرهٔ شروع فقط یک بار نشان داده می‌شود.
 
+    جابه‌جاییِ پرچمِ پنجره و چندبار ShowWindow/TopMost هندلِ ویندوز را از نو
+    می‌ساخت و فرم‌ها پشت سر هم باز و بسته دیده می‌شدند. یک ShowWindow کافی
+    است تا اگر پروسه با start /MIN آمده باشد، پنجره مخفی نماند.
+    """
     app = QApplication.instance()
-    splash = getattr(app, "_peecha_splash", None) if app is not None else None
-    if splash is not None:
-        try:
-            splash.finish(window)
-        except Exception:
-            try:
-                splash.close()
-            except Exception:
-                pass
-        app._peecha_splash = None
-
-    # وسط‌چین‌کردن فقط برایِ پنجره‌یِ غیرِ Maximized معنا داره — رویِ پنجره‌یِ
-    # Maximized هم بی‌اثره (کلِ صفحه رو پر کرده) و هم (طبقِ بالا) خودش باعثِ
-    # از دست رفتنِ Maximized می‌شد.
-    if not was_maximized and app is not None and app.primaryScreen() is not None:
-        geo = app.primaryScreen().availableGeometry()
-        frame = window.frameGeometry()
-        frame.moveCenter(geo.center())
-        window.move(frame.topLeft())
-
     window.setWindowModality(Qt.NonModal)
-
-    # هیچ پنجره‌ای — چه بی‌فریم (فرم ورود) چه معمولی (فرمِ اصلی/داشبورد،
-    # فعال‌سازیِ لایسنس) — نباید با تغییرِ windowFlag بعد از نمایش، دوباره‌ساخته
-    # بشه: روی ویندوز این کار باعث می‌شد handleِ نیتیوِ پنجره در وسطِ رندر
-    # دوباره ساخته بشه و پنجره یه لحظه غیب/دوباره ظاهر بشه (چندتا فرم پشت سرِ
-    # هم موقعِ بازشدنِ برنامه باز و بسته می‌شدن). قبلاً این رفتار فقط برای
-    # پنجره‌های بی‌فریم اصلاح شده بود (با toggle کردنِ WindowStaysOnTopHint)؛
-    # حالا برای همه‌ی پنجره‌ها یکسان شده: فقط یک بار show/raise/activate،
-    # بدونِ دست‌زدن به WindowStaysOnTopHint.
-    #
-    # نکته‌ی مهمِ ویندوز: launch-gui.cmd پروسه رو با `start "" /MIN` اجرا
-    # می‌کنه (برایِ جلوگیری از فلَشِ یه کنسول/پنجره‌ی خام حینِ بالا اومدنِ
-    # پایتون) — یعنی STARTUPINFOِ خودِ پروسه SW_SHOWMINNOACTIVE رو
-    # درخواست کرده. ویندوز این درخواست رو رویِ **اولین** پنجره‌ای که این
-    # پروسه نشون می‌ده اعمال می‌کنه، حتی اگه Qt صریحاً show() رو صدا زده
-    # باشه — یعنی اولین فرم (چه لاگین، چه فعال‌سازیِ لایسنس، بسته به اینکه
-    # کدوم اول باز بشه) ممکنه Minimized/نامرئی بمونه بدونِ هیچ خطا یا
-    # نشونه‌ای تویِ لاگ (باگِ گزارش‌شده‌یِ «فرمِ لایسنس اصلاً دیده نمی‌شه»،
-    # حتی تویِ Alt+Tab). showNormal() این حالتِ به‌ارث‌رسیده رو صریحاً پاک
-    # می‌کنه — برخلافِ تغییرِ windowFlags، فقط windowState رو عوض می‌کنه و
-    # نیازی به بازساختِ handleِ نیتیو نداره، پس با نکته‌ی بالا تداخلی نداره.
-    # showNormal() هم Minimized رو پاک می‌کنه هم Maximized رو — یعنی برایِ
-    # فرمِ اصلی (که apply_window_geometry قبل از این تابع، طبقِ تنظیماتِ
-    # ذخیره‌شده یا اولین‌اجرا، showMaximized() صداش زده بود)، این خط دوباره
-    # پنجره رو به حالتِ عادی/کوچیک برمی‌گردوند — دقیقاً باگِ گزارش‌شده‌یِ
-    # «برنامه تمام‌صفحه باز نمی‌شه». پس فقط اگه از قبل Maximized نبوده،
-    # showNormal() صدا زده می‌شه؛ وگرنه با showMaximized() همون حالت حفظ
-    # می‌شه (Minimized بازم پاک می‌مونه، چون خودِ Maximized/Minimized دوتا
-    # فلگِ متفاوتن).
-    window.setWindowState(window.windowState() & ~Qt.WindowMinimized)
-    if was_maximized:
+    if maximized:
+        window.setWindowState(
+            (window.windowState() | Qt.WindowMaximized) & ~Qt.WindowMinimized
+        )
         window.showMaximized()
     else:
-        window.showNormal()
+        window.setWindowState(window.windowState() & ~Qt.WindowMinimized)
+        if app is not None and app.primaryScreen() is not None:
+            geo = app.primaryScreen().availableGeometry()
+            frame = window.frameGeometry()
+            frame.moveCenter(geo.center())
+            window.move(frame.topLeft())
+        window.show()
     window.raise_()
     window.activateWindow()
-    if app is not None:
-        app.processEvents()
 
-    # نکته‌ی مهمِ دوم (تاییدشده با تستِ واقعیِ کاربر): showNormal() از نظرِ
-    # خودِ Qt کار می‌کنه (isVisible/isMinimized/isActiveWindow همه درستن)،
-    # ولی وقتی پروسه از طریقِ launch-gui.cmd’s `start "" /MIN pythonw.exe`
-    # اجرا بشه (نه مستقیم از کنسول)، پنجره همچنان رویِ صفحه دیده نمی‌شه —
-    # نه تویِ تسک‌بار، نه Alt+Tab. این یعنی مشکل بعدِ لایه‌ی Qt و تویِ خودِ
-    # ویندوزه (احتمالاً محدودیتِ foreground-lock که SetForegroundWindow رو
-    # برایِ پروسه‌هایِ تازه‌اسپاون‌شده/بدونِ ورودیِ کاربر بی‌صدا رد می‌کنه،
-    # بدونِ اینکه Qt متوجه بشه). این‌جا مستقیم با WinAPI (نه windowFlagsِ
-    # Qt — پس هیچ ریسکِ بازسازیِ handleِ نیتیو نداره) یه‌بار دیگه به‌زور
-    # پنجره رو جلو می‌آریم: toggleِ HWND_TOPMOST/HWND_NOTOPMOST دقیقاً همون
-    # ترفندِ شناخته‌شده‌ست که ویندوز رو مجبور می‌کنه صرف‌نظر از
-    # foreground-lock، پنجره رو واقعاً رویِ صفحه بیاره.
     if sys.platform == "win32":
         try:
             import ctypes
 
             hwnd = int(window.winId())
             user32 = ctypes.windll.user32
-            SW_SHOW, SW_RESTORE, SW_SHOWMAXIMIZED = 5, 9, 3
-            HWND_TOPMOST, HWND_NOTOPMOST = -1, -2
-            SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW = 0x0002, 0x0001, 0x0040
-            # SW_RESTORE رویِ یه پنجره‌یِ Maximized صریحاً می‌گه «به اندازه/موقعیتِ
-            # عادی برگرد» — یعنی همین‌جا، درست بعدِ اینکه Qt’s showMaximized()
-            # (چند خط بالاتر) پنجره رو درست Maximized نشون داده بود، این تماس
-            # بی‌قیدوشرط دوباره کوچیکش می‌کرد (باگِ «اول تمام‌صفحه باز می‌شه،
-            # بعد خودش جمع می‌شه» — چون این بلوک صرفاً برایِ رفعِ نامرئی‌موندنِ
-            # فرمِ لاگین/لایسنس اضافه شده بود و فرقی بینِ فرمِ Maximized و
-            # غیرِ Maximized نمی‌ذاشت).
-            user32.ShowWindow(hwnd, SW_SHOWMAXIMIZED if was_maximized else SW_RESTORE)
-            user32.ShowWindow(hwnd, SW_SHOW)
+            sw_shownormal, sw_showmaximized = 1, 3
+            user32.ShowWindow(hwnd, sw_showmaximized if maximized else sw_shownormal)
             fg_ok = bool(user32.SetForegroundWindow(hwnd))
-            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
-            user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
-            user32.BringWindowToTop(hwnd)
-            _boot_log(f"{label}: win32 force-show applied (SetForegroundWindow ok={fg_ok})")
+            _boot_log(f"{label}: win32 show once (SetForegroundWindow ok={fg_ok})")
         except Exception as exc:
-            _boot_log(f"{label}: win32 force-show failed: {exc}")
+            _boot_log(f"{label}: win32 show failed: {exc}")
+
+    splash = getattr(app, "_peecha_splash", None) if app is not None else None
+    if splash is not None:
+        try:
+            splash.close()
+        except Exception:
+            pass
+        app._peecha_splash = None
 
     _startup_log.info("%s opened", label)
     _boot_log(
@@ -3712,11 +3651,11 @@ def main(existing_app=None):
         main_win = PeechaLauncher()
         _boot_log("main window construction done (all tabs built)")
         apply_window_geometry(main_win, cfg_local)
-        _present_startup_window(main_win, "Main window")
-        _boot_log("main window shown")
         apply_brand_window_icon(main_win)
-        QTimer.singleShot(0, lambda: main_win.apply_theme(cfg_local.get("APP_THEME", "navy")))
-        QTimer.singleShot(0, lambda: main_win.apply_font_size(cfg_local.get("APP_FONT_SIZE", 14)))
+        main_win.apply_theme(cfg_local.get("APP_THEME", "navy"))
+        main_win.apply_font_size(cfg_local.get("APP_FONT_SIZE", 14))
+        _present_startup_window(main_win, "Main window", maximized=True)
+        _boot_log("main window shown")
         QTimer.singleShot(3000, lambda: _schedule_profile_bootstrap(main_win))
         # سرورِ محلیِ دریافتِ عکسِ موبایل — اگه تویِ تنظیمات فعال باشه، حتی
         # بدونِ بازکردنِ تبِ تنظیمات هم باید همون اول بالا بیاد (وگرنه فقط

@@ -1092,6 +1092,74 @@ class SettingsTab(QWidget):
 
         restart_application()
 
+    def _export_profile_backup(self):
+        import datetime
+
+        from sync_app.core.user_profile import get_current_profile_id
+
+        profile_id = get_current_profile_id() or "default"
+        default_name = f"PeechaSync-{profile_id}-{datetime.datetime.now().strftime('%Y%m%d-%H%M')}.zip"
+        path, _ = QFileDialog.getSaveFileName(self, "ذخیرهٔ بکاپ این پروفایل", default_name, "Zip Files (*.zip)")
+        if not path:
+            return
+        if not path.lower().endswith(".zip"):
+            path += ".zip"
+        try:
+            from sync_app.core.full_data_backup import export_profile_backup
+
+            result = export_profile_backup(path, profile_id)
+        except Exception as exc:
+            QMessageBox.critical(self, "خطا در خروجی‌گیری", str(exc))
+            return
+        size_mb = result["total_size"] / (1024 * 1024)
+        QMessageBox.information(
+            self, "بکاپ پروفایل گرفته شد",
+            f"پروفایل «{result['profile_id']}»: {result['file_count']} فایل ({size_mb:.1f} مگابایت)\n{result['path']}\n\n"
+            "لایسنس و پروفایل‌های دیگر داخل این فایل نیستند.",
+        )
+
+    def _import_profile_backup(self):
+        path, _ = QFileDialog.getOpenFileName(self, "انتخاب بکاپ یک پروفایل", "", "Zip Files (*.zip)")
+        if not path:
+            return
+        try:
+            from sync_app.core.full_data_backup import read_backup_kind
+
+            kind = read_backup_kind(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "خطا در خواندن فایل", str(exc))
+            return
+        if kind.get("kind") != "profile":
+            QMessageBox.warning(
+                self, "نوع فایل",
+                "این فایل بکاپ همهٔ پروفایل‌هاست. از دکمهٔ «بازگردانی کامل» استفاده کنید.",
+            )
+            return
+        profile_id = kind.get("profile_id") or "default"
+        confirm = QMessageBox.question(
+            self, "تأیید بازگردانی پروفایل",
+            f"فقط پروفایل «{profile_id}» با این فایل جایگزین شود؟\n\n"
+            "پروفایل‌های دیگر و لایسنس دست نمی‌خورند. نسخهٔ فعلی همین پروفایل کنار گذاشته می‌شود.",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if confirm != QMessageBox.Yes:
+            return
+        try:
+            from sync_app.core.full_data_backup import import_profile_backup
+
+            result = import_profile_backup(path, profile_id)
+        except Exception as exc:
+            QMessageBox.critical(self, "خطا در بازگردانی", str(exc))
+            return
+        msg = f"پروفایل «{result['profile_id']}» بازگردانی شد ({result['extracted']} فایل)."
+        if result.get("backup_dir"):
+            msg += f"\nنسخهٔ قبلی این پروفایل این‌جا ماند:\n{result['backup_dir']}"
+        msg += "\n\nبرنامه الان ریستارت می‌شود."
+        QMessageBox.information(self, "بازگردانی انجام شد", msg)
+        from sync_app.core.app_restart import restart_application
+
+        restart_application()
+
     def _resolve_sql_auth_mode_for_save(self, existing_config):
         auth_mode = self._last_success_sql_auth_mode
         if auth_mode in ["sql", "windows"]:
@@ -1169,9 +1237,14 @@ class SettingsTab(QWidget):
         self.preset_combo.setMinimumWidth(220)
         preset_bar_layout.addWidget(self.preset_combo, 1)
 
-        self.preset_save_btn = QPushButton("💾 ذخیره به‌عنوان...")
+        self.preset_new_btn = QPushButton("＋ پروفایل جدید")
+        self.preset_new_btn.setMinimumHeight(36)
+        self.preset_new_btn.clicked.connect(self._on_new_profile)
+        preset_bar_layout.addWidget(self.preset_new_btn)
+
+        self.preset_save_btn = QPushButton("💾 ذخیره روی همین پروفایل")
         self.preset_save_btn.setMinimumHeight(36)
-        self.preset_save_btn.clicked.connect(self._on_save_config_preset)
+        self.preset_save_btn.clicked.connect(self._on_save_current_profile)
         preset_bar_layout.addWidget(self.preset_save_btn)
 
         self.preset_delete_btn = QPushButton("🗑 حذف")
@@ -1182,9 +1255,8 @@ class SettingsTab(QWidget):
         outer_layout.addWidget(preset_bar)
 
         preset_hint = QLabel(
-            "هر پیش‌تنظیم کل تنظیمات این تب (دیتابیس، پلتفرم، فروشگاه، تم و بقیه) را زیر یک "
-            "عنوان ذخیره می‌کند — با انتخاب یک پیش‌تنظیم، همه‌ی این تنظیمات جایگزین تنظیمات "
-            "فعلی و بلافاصله اعمال می‌شود."
+            "اول «پروفایل جدید» را بزنید و فقط نام را ذخیره کنید. بعد تنظیمات را وارد کنید و "
+            "«ذخیره روی همین پروفایل» را بزنید. ذخیره، پوشهٔ دیگری نمی‌سازد."
         )
         preset_hint.setWordWrap(True)
         preset_hint.setStyleSheet("color:#64748b; font-size:10px; padding: 0 4px;")
@@ -1541,11 +1613,18 @@ class SettingsTab(QWidget):
             "پروفایل دیگر برای فروشگاه پرستاشاپ."
         )
         self.profile_switch_button.clicked.connect(self._open_profile_switcher)
+        self.profile_reset_match_button = QPushButton("پاک کردن تطبیق این پروفایل")
+        self.profile_reset_match_button.setToolTip(
+            "لینک کالا، دسته‌بندی و متغیر فقط برای سایت و دیتابیس همین پروفایل پاک می‌شود. "
+            "اتصال دیتابیس و سایت و سفارش‌های ثبت‌شده می‌مانند."
+        )
+        self.profile_reset_match_button.clicked.connect(self._reset_current_profile_matches)
         profile_row = QWidget()
         profile_row_layout = QHBoxLayout(profile_row)
         profile_row_layout.setContentsMargins(0, 0, 0, 0)
         profile_row_layout.addWidget(QLabel(get_current_profile_id() or "—"))
         profile_row_layout.addWidget(self.profile_switch_button)
+        profile_row_layout.addWidget(self.profile_reset_match_button)
         profile_row_layout.addStretch()
         app_layout.addRow(QLabel("پروفایل فعال:"), profile_row)
 
@@ -2483,25 +2562,33 @@ class SettingsTab(QWidget):
         # بکاپِ خودکارِ بالا و بازیابیِ scopeِ سایت هر دو داخلِ همین پوشه‌ن —
         # اگه کلِ پوشه پاک بشه (نه فقط خودِ برنامه)، هیچ‌کدوم کمکی نمی‌کنن.
         # این بخش یک خروجیِ کاملِ قابلِ‌ذخیره‌یِ بیرون از سیستم می‌سازه.
-        full_backup_group = QGroupBox("📦 پشتیبان‌گیریِ کامل (برایِ نصبِ مجدد/فرمت)")
+        full_backup_group = QGroupBox("📦 پشتیبان پروفایل و پشتیبان کل داده‌ها")
         full_backup_layout = QVBoxLayout()
         full_backup_hint = QLabel(
-            "بکاپِ خودکارِ بالا و «بازیابیِ لینک‌هایِ سایتِ قبلی» فقط داخلِ همین "
-            "پوشه‌یِ دادهٔ برنامه کار می‌کنن — اگه کلِ این پوشه (مثلاً با فرمت/ریستِ "
-            "ویندوز یا تعویضِ سیستم) پاک بشه، اون‌ها هم از بین می‌رن. این‌جا می‌تونید "
-            "یک خروجیِ کامل (تنظیمات + همه‌یِ لینک‌هایِ تطبیقِ همه‌یِ سایت‌ها) بگیرید "
-            "و جایی بیرون از سیستم (فلش/ابر) نگه دارید.\n"
-            "⚠️ این فایل شاملِ اطلاعاتِ حساس (رمزِ دیتابیس، کلیدهایِ API) است — جایِ امن نگه دارید."
+            "بکاپ این پروفایل فقط تنظیمات، عکس‌ها و لینک‌های همان پروفایل است. "
+            "بکاپ کامل، لایسنس و همهٔ پروفایل‌ها را یکجا برمی‌دارد.\n"
+            "بازگردانی هر کدام فقط همان محدوده را برمی‌گرداند و دیگری را عوض نمی‌کند.\n"
+            "این فایل‌ها رمز دیتابیس و کلید فروشگاه را دارند. جای امن نگه دارید."
         )
         full_backup_hint.setWordWrap(True)
         full_backup_hint.setStyleSheet("color:#64748b; font-size:10px;")
         full_backup_layout.addWidget(full_backup_hint)
 
+        profile_backup_row = QHBoxLayout()
+        self.profile_backup_export_btn = QPushButton("📤 بکاپ این پروفایل...")
+        self.profile_backup_export_btn.clicked.connect(self._export_profile_backup)
+        profile_backup_row.addWidget(self.profile_backup_export_btn)
+        self.profile_backup_import_btn = QPushButton("📥 بازگردانی این پروفایل...")
+        self.profile_backup_import_btn.clicked.connect(self._import_profile_backup)
+        profile_backup_row.addWidget(self.profile_backup_import_btn)
+        profile_backup_row.addStretch()
+        full_backup_layout.addLayout(profile_backup_row)
+
         full_backup_btn_row = QHBoxLayout()
-        self.full_backup_export_btn = QPushButton("📤 خروجیِ کامل...")
+        self.full_backup_export_btn = QPushButton("📤 بکاپ کامل همهٔ پروفایل‌ها...")
         self.full_backup_export_btn.clicked.connect(self._export_full_backup)
         full_backup_btn_row.addWidget(self.full_backup_export_btn)
-        self.full_backup_import_btn = QPushButton("📥 بازگردانیِ کامل از فایل...")
+        self.full_backup_import_btn = QPushButton("📥 بازگردانی کامل...")
         self.full_backup_import_btn.clicked.connect(self._import_full_backup)
         full_backup_btn_row.addWidget(self.full_backup_import_btn)
         full_backup_btn_row.addStretch()
@@ -3498,6 +3585,31 @@ class SettingsTab(QWidget):
     def _open_license_api_settings_page(self):
         self._open_external_url(self._wp_admin_url("wp-admin/admin.php?page=peecha-licenses"))
 
+    def _reset_current_profile_matches(self):
+        from sync_app.core.user_profile import get_current_profile_id, reset_profile_match_data
+
+        profile_id = get_current_profile_id() or "—"
+        answer = QMessageBox.question(
+            self,
+            "پاک کردن تطبیق",
+            f"تطبیق پروفایل «{profile_id}» برای همین سایت و همین دیتابیس پاک شود؟\n\n"
+            "لینک کالا، دسته‌بندی، متغیر و حافظهٔ ارسال عکس فقط همین‌جا حذف می‌شود.\n"
+            "پروفایل، سایت و دیتابیس‌های دیگر دست نمی‌خورند.\n"
+            "اتصال و سفارش‌هایی که قبلاً ثبت شده‌اند می‌مانند.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        result = reset_profile_match_data()
+        QMessageBox.information(
+            self,
+            "انجام شد",
+            f"تطبیق همین سایت و دیتابیس در پروفایل «{result.get('profile') or profile_id}» پاک شد "
+            f"({result.get('removed', 0)} فایل).\n"
+            "پروفایل‌های دیگر دست نخورده‌اند. ارسال بعدی کالاهای همین پروفایل را از نو تطبیق می‌کند.",
+        )
+
     def _open_profile_switcher(self):
         from sync_app.core.profile_switcher_dialog import ProfileSwitcherDialog
 
@@ -3587,7 +3699,7 @@ class SettingsTab(QWidget):
     def _needs_wc_site_guard(self) -> bool:
         from sync_app.core.wc_site_edit_guard import wc_site_credentials_changed, wc_site_is_saved_profile
 
-        if self._wc_guard_busy or self._wc_site_switching:
+        if self._wc_guard_busy or self._wc_site_switching or getattr(self, "_save_as_folder_open", False):
             return False
         baseline = self._wc_active_site_baseline or {}
         if not wc_site_is_saved_profile(baseline):
@@ -3655,6 +3767,7 @@ class SettingsTab(QWidget):
         self._load_wc_site_into_form(new_site)
         self._apply_active_wc_site_to_runtime_config()
         self._refresh_dirty_state()
+        self._open_save_as_folder(active_id, self._active_wc_site_id)
         append_system_log(
             "settings",
             f"تنظیمات WooCommerce به‌عنوان سایت جدید «{label}» ذخیره شد — پروفایل قبلی بازگردانده شد.",
@@ -3706,6 +3819,10 @@ class SettingsTab(QWidget):
         except Exception as exc:
             append_system_log("settings", f"ذخیره سایت Woo: {exc}", level="ERROR")
             return False
+        finally:
+            from sync_app.core.user_profile import release_provisional_name
+
+            release_provisional_name()
 
     def _broadcast_wc_config_reload(self):
         from sync_app.core.connectivity_guard import find_peecha_launcher
@@ -3931,7 +4048,7 @@ class SettingsTab(QWidget):
     def _needs_ps_site_guard(self) -> bool:
         from sync_app.core.ps_site_edit_guard import ps_site_credentials_changed, ps_site_is_saved_profile
 
-        if self._ps_guard_busy or self._ps_site_switching:
+        if self._ps_guard_busy or self._ps_site_switching or getattr(self, "_save_as_folder_open", False):
             return False
         baseline = self._ps_active_site_baseline or {}
         if not ps_site_is_saved_profile(baseline):
@@ -3999,6 +4116,7 @@ class SettingsTab(QWidget):
         self._load_ps_site_into_form(new_site)
         self._apply_active_ps_site_to_runtime_config()
         self._refresh_dirty_state()
+        self._open_save_as_folder(active_id, self._active_ps_site_id)
         append_system_log(
             "settings",
             f"تنظیمات PrestaShop به‌عنوان سایت جدید «{label}» ذخیره شد — پروفایل قبلی بازگردانده شد.",
@@ -4050,6 +4168,10 @@ class SettingsTab(QWidget):
         except Exception as exc:
             append_system_log("settings", f"ذخیره سایت PrestaShop: {exc}", level="ERROR")
             return False
+        finally:
+            from sync_app.core.user_profile import release_provisional_name
+
+            release_provisional_name()
 
     def _on_ps_site_name_changed(self):
         if self._ps_site_switching:
@@ -4217,10 +4339,83 @@ class SettingsTab(QWidget):
     # پیش‌تنظیم‌های نام‌دارِ کلِ تنظیمات
     # ------------------------------------------------------------------
 
-    def _refresh_preset_combo(self):
-        from sync_app.core.config_presets import ACTIVE_CONFIG_PRESET_ID_KEY, list_presets
+    def _on_new_profile(self):
+        from PyQt5.QtWidgets import QInputDialog
+
+        from sync_app.core.user_profile import create_blank_profile, get_current_profile_id
+
+        title, ok = QInputDialog.getText(self, "پروفایل جدید", "نام پروفایل را وارد کنید:")
+        if not ok:
+            return
+        title = (title or "").strip()
+        if not title:
+            QMessageBox.warning(self, "پروفایل", "نام پروفایل را وارد کنید.")
+            return
+        path = create_blank_profile(title, get_current_profile_id() or "default")
+        if not path:
+            QMessageBox.warning(self, "پروفایل", "پروفایل ساخته نشد.")
+            return
+        self.config = load_secure_config(None) or {}
+        self._ui_built = False
+        self._deferred_build_ui()
+        QMessageBox.information(
+            self,
+            "پروفایل جدید",
+            f"پروفایل «{title}» ساخته شد. تنظیمات را وارد کنید و روی همین پروفایل ذخیره کنید.",
+        )
+
+    def _on_save_current_profile(self):
+        from sync_app.core.config_presets import ACTIVE_CONFIG_PRESET_ID_KEY
+        from sync_app.core.user_profile import get_current_profile_id, profile_dir, remember_preset
+
+        self.save_config()
+        preset_id = str((self.config or {}).get(ACTIVE_CONFIG_PRESET_ID_KEY) or "")
+        folder = profile_dir(get_current_profile_id() or "default")
+        title = ""
+        if preset_id:
+            for item in self._known_presets():
+                if str(item.get("id") or "") == preset_id:
+                    title = str(item.get("title") or "")
+                    break
+        if preset_id and folder:
+            remember_preset(preset_id, title or "بدون عنوان", os.path.basename(folder))
+        self._refresh_preset_combo()
+
+    def _open_save_as_folder(self, previous_owner: str, new_owner: str) -> None:
+        """پوشهٔ فعلی سر جایش می‌ماند و پروفایل تازه همان لحظه پوشهٔ -1 می‌گیرد."""
+        from sync_app.core.user_profile import (
+            claim_folder_owner,
+            create_save_as_folder,
+            get_current_profile_id,
+            profile_dir,
+        )
+
+        login = get_current_profile_id() or "default"
+        current = profile_dir(login)
+        previous_owner = str(previous_owner or "").strip()
+        new_owner = str(new_owner or "").strip()
+        if current and previous_owner:
+            claim_folder_owner(current, previous_owner)
+        if new_owner:
+            create_save_as_folder(login, new_owner)
+
+    def _known_presets(self):
+        from sync_app.core.config_presets import list_presets
+        from sync_app.core.user_profile import preset_catalog
 
         presets = list_presets(self.config)
+        known = {str(item.get("id") or "") for item in presets}
+        for item in preset_catalog():
+            preset_id = str(item.get("id") or "")
+            if preset_id and preset_id not in known:
+                presets.append({"id": preset_id, "title": item.get("title") or "بدون عنوان", "snapshot": {}})
+                known.add(preset_id)
+        return presets
+
+    def _refresh_preset_combo(self):
+        from sync_app.core.config_presets import ACTIVE_CONFIG_PRESET_ID_KEY
+
+        presets = self._known_presets()
         self._config_presets_switching = True
         try:
             self.preset_combo.blockSignals(True)
@@ -4239,15 +4434,14 @@ class SettingsTab(QWidget):
     def _on_preset_combo_changed(self, _index):
         if self._config_presets_switching:
             return
-        from sync_app.core.config_presets import find_preset, list_presets
+        from sync_app.core.config_presets import find_preset
 
         new_id = str(self.preset_combo.currentData() or "")
         self.preset_delete_btn.setEnabled(bool(new_id))
         if not new_id:
             return
 
-        presets = list_presets(self.config)
-        preset = find_preset(presets, new_id)
+        preset = find_preset(self._known_presets(), new_id)
         if preset is None:
             return
 
@@ -4266,12 +4460,22 @@ class SettingsTab(QWidget):
         QTimer.singleShot(0, lambda: self._apply_config_preset(preset))
 
     def _apply_config_preset(self, preset):
-        from sync_app.core.config_presets import ACTIVE_CONFIG_PRESET_ID_KEY, apply_preset
+        from sync_app.core.config_presets import ACTIVE_CONFIG_PRESET_ID_KEY
+        from sync_app.core.user_profile import activate_owner_folder, get_current_profile_id
 
-        new_cfg = apply_preset(self.config, preset)
-        new_cfg[ACTIVE_CONFIG_PRESET_ID_KEY] = str(preset.get("id") or "")
-        save_secure_config(new_cfg)
-        self.config = dict(new_cfg)
+        preset_id = str(preset.get("id") or "")
+        folder = activate_owner_folder(get_current_profile_id() or "default", f"preset:{preset_id}")
+        if not folder:
+            QMessageBox.warning(
+                self,
+                "پروفایل",
+                "پوشهٔ این پروفایل پیدا نشد. تنظیمات و لینک‌های پروفایل فعلی دست نخورد.",
+            )
+            self._refresh_preset_combo()
+            return
+        loaded = load_secure_config(None) or {}
+        loaded[ACTIVE_CONFIG_PRESET_ID_KEY] = preset_id
+        self.config = dict(loaded)
         self._ui_built = False
         self._deferred_build_ui()
 
@@ -4332,40 +4536,82 @@ class SettingsTab(QWidget):
         else:
             target_id = ""
 
-        self.save_config()  # فیلدهای فعلیِ فرم را ذخیره و self.config را به‌روز می‌کند
+        extra_hold = False
+        self._save_as_folder_open = False
+        try:
+            if not target_id:
+                from sync_app.core.user_profile import get_current_profile_id, profile_dir, remember_preset
 
-        updated_cfg = save_preset(self.config, title, preset_id=target_id)
-        saved = next((p for p in list_presets(updated_cfg) if str(p.get("title")) == title), None)
-        updated_cfg[ACTIVE_CONFIG_PRESET_ID_KEY] = str(saved.get("id")) if saved else ""
-        save_secure_config(updated_cfg)
-        self.config = dict(updated_cfg)
-        self._refresh_preset_combo()
-        QMessageBox.information(self, "پیش‌تنظیم", f"تنظیمات با عنوان «{title}» ذخیره شد.")
+                login = get_current_profile_id() or "default"
+                current_folder = profile_dir(login)
+                if current_id and current_folder:
+                    target_id = current_id
+                    remember_preset(current_id, title, os.path.basename(current_folder))
+                else:
+                    QMessageBox.information(
+                        self,
+                        "پروفایل",
+                        "اول با دکمهٔ «پروفایل جدید» نام پروفایل را بسازید، بعد تنظیمات را روی همان ذخیره کنید.",
+                    )
+                    return
+
+            self.save_config()  # فیلدهای فعلیِ فرم را ذخیره و self.config را به‌روز می‌کند
+            from sync_app.core.user_profile import get_current_profile_id, profile_dir, remember_preset
+
+            saved_folder = profile_dir(get_current_profile_id() or "default")
+            if saved_folder and target_id:
+                remember_preset(target_id, title, os.path.basename(saved_folder))
+
+            updated_cfg = save_preset(self.config, title, preset_id=target_id)
+            saved = next((p for p in list_presets(updated_cfg) if str(p.get("title")) == title), None)
+            updated_cfg[ACTIVE_CONFIG_PRESET_ID_KEY] = str(saved.get("id")) if saved else ""
+            save_secure_config(updated_cfg)
+            self.config = dict(updated_cfg)
+            self._refresh_preset_combo()
+            QMessageBox.information(self, "پیش‌تنظیم", f"تنظیمات با عنوان «{title}» ذخیره شد.")
+        finally:
+            self._save_as_folder_open = False
+            if extra_hold:
+                from sync_app.core.user_profile import (
+                    ensure_shop_folder,
+                    get_current_profile_id,
+                    release_provisional_name,
+                )
+
+                release_provisional_name()
+                ensure_shop_folder(get_current_profile_id() or "default", self.config, finalize=True)
 
     def _on_delete_config_preset(self):
-        from sync_app.core.config_presets import ACTIVE_CONFIG_PRESET_ID_KEY, delete_preset, list_presets
+        from sync_app.core.config_presets import list_presets
+        from sync_app.core.user_profile import preset_catalog
 
         current_id = str(self.preset_combo.currentData() or "")
         if not current_id:
             return
         presets = list_presets(self.config)
         preset = next((p for p in presets if str(p.get("id")) == current_id), None)
-        title = str((preset or {}).get("title") or "این پیش‌تنظیم")
+        catalog_item = next((p for p in preset_catalog() if str(p.get("id")) == current_id), None)
+        title = str((preset or catalog_item or {}).get("title") or "این پروفایل")
         answer = QMessageBox.question(
             self,
-            "حذف پیش‌تنظیم",
-            f"پیش‌تنظیمِ «{title}» حذف شود؟ (تنظیمات فعلیِ برنامه تغییری نمی‌کند، فقط از لیست حذف می‌شود.)",
+            "حذف پروفایل",
+            f"پروفایل «{title}» و پوشهٔ فایل‌هایش حذف شود؟",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if answer != QMessageBox.Yes:
             return
-        updated_cfg = delete_preset(self.config, current_id)
-        if str(updated_cfg.get(ACTIVE_CONFIG_PRESET_ID_KEY) or "") == current_id:
-            updated_cfg[ACTIVE_CONFIG_PRESET_ID_KEY] = ""
-        save_secure_config(updated_cfg)
-        self.config = dict(updated_cfg)
-        self._refresh_preset_combo()
+        from sync_app.core.user_profile import delete_profile_storage, preset_catalog, activate_owner_folder, get_current_profile_id
+
+        delete_profile_storage(current_id)
+        remaining = preset_catalog()
+        if remaining:
+            activate_owner_folder(get_current_profile_id() or "default", f"preset:{remaining[0].get('id')}")
+            self.config = load_secure_config(None) or {}
+        else:
+            self.config = {}
+        self._ui_built = False
+        self._deferred_build_ui()
 
     def _wc_config_from_form(self):
         timeout_sec = self.get_optimized_timeout()
@@ -5721,6 +5967,15 @@ class SettingsTab(QWidget):
 
             config_to_save = self._apply_wc_sites_to_config_dict(config_to_save)
             config_to_save = self._apply_ps_sites_to_config_dict(config_to_save)
+            from sync_app.core.integrations.erp_provider import normalize_erp_provider_key
+            from sync_app.core.sync_utils import remember_selected_groups, swap_selected_groups_for_provider
+
+            old_provider = normalize_erp_provider_key(old_cfg.get("ERP_PROVIDER"))
+            new_provider = normalize_erp_provider_key(config_to_save.get("ERP_PROVIDER"))
+            if old_provider != new_provider:
+                swap_selected_groups_for_provider(config_to_save, old_provider, new_provider)
+            else:
+                remember_selected_groups(config_to_save)
             config_to_save["WC_PARALLEL_WORKERS"] = int(self.parallel_workers_spin.value())
             old_product_mode = str(self.config.get("PRODUCT_MODE", "with_variants"))
             new_product_mode = self.product_mode_combo.currentData()
@@ -5759,6 +6014,10 @@ class SettingsTab(QWidget):
             append_system_log("settings", f"خطا در ذخیره تنظیمات: {e}", level="ERROR")
             self.status_label.setText(f"❌ خطا در ذخیره تنظیمات: {e}")
             self.status_label.setStyleSheet("color: red; font-weight: bold;")
+        finally:
+            from sync_app.core.user_profile import release_provisional_name
+
+            release_provisional_name()
 
     def preview_font_size_change(self):
         # ذخیره و اعمال فوری سایز فونت انتخاب‌شده

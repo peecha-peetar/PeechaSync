@@ -1,13 +1,15 @@
 """
 قفل «ویرایش» برای تب‌های حساس (تنظیمات، فعال‌سازی، همگام‌سازی خودکار) —
 این تب‌ها به‌طور پیش‌فرض فقط‌خواندنی هستن و فقط با یک رمز دوم (که فقط
-توسعه‌دهنده می‌دونه) قابل ویرایش می‌شن. رمز به‌صورت هش‌شده (نه متن ساده)
-داخل همون فایل تنظیمات رمزنگاری‌شده‌ی برنامه ذخیره می‌شه.
+توسعه‌دهنده می‌دونه) قابل ویرایش می‌شن. رمز به‌صورت هش‌شده (نه متن ساده) در پوشهٔ مشترک برنامه ذخیره می‌شه،
+نه داخل تنظیمات یک پروفایل، تا با عوض شدن یا پاک شدن پروفایل از بین نرود.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import secrets
 
 DEV_LOCK_HASH_KEY = "DEV_LOCK_PASSWORD_HASH"
@@ -31,29 +33,66 @@ def verify_master_password(password: str) -> bool:
     return hashlib.sha256(password.encode("utf-8")).hexdigest() == _MASTER_PASSWORD_SHA256
 
 
-def has_dev_password(config: dict | None = None) -> bool:
-    from sync_app.core.secure_config_loader import load_secure_config
+def _dev_lock_path() -> str:
+    from sync_app.core.user_profile import shared_dir
 
-    cfg = config if config is not None else (load_secure_config(None) or {})
-    return bool(cfg.get(DEV_LOCK_HASH_KEY))
+    return os.path.join(shared_dir(), "dev_lock.json")
+
+
+def _read_dev_lock_file() -> dict:
+    path = _dev_lock_path()
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_dev_lock_file(salt: str, password_hash: str) -> None:
+    path = _dev_lock_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump({"salt": salt, "hash": password_hash}, handle, ensure_ascii=False)
+
+
+def _dev_lock_record(config: dict | None = None) -> tuple[str, str]:
+    """هش رمز دوم مال کل برنامه است. اگر فقط داخل تنظیمات یک پروفایل مانده باشد، به پوشهٔ مشترک منتقل می‌شود."""
+    stored = _read_dev_lock_file()
+    salt = str(stored.get("salt") or "")
+    password_hash = str(stored.get("hash") or "")
+    if password_hash:
+        return salt, password_hash
+
+    cfg = config
+    if cfg is None:
+        try:
+            from sync_app.core.secure_config_loader import load_secure_config
+
+            cfg = load_secure_config(None) or {}
+        except Exception:
+            cfg = {}
+    salt = str((cfg or {}).get(DEV_LOCK_SALT_KEY) or "")
+    password_hash = str((cfg or {}).get(DEV_LOCK_HASH_KEY) or "")
+    if password_hash:
+        _write_dev_lock_file(salt, password_hash)
+    return salt, password_hash
+
+
+def has_dev_password(config: dict | None = None) -> bool:
+    _salt, password_hash = _dev_lock_record(config)
+    return bool(password_hash)
 
 
 def set_dev_password(password: str) -> None:
-    from sync_app.core.secure_config_loader import load_secure_config, save_secure_config
-
-    cfg = load_secure_config(None) or {}
     salt = secrets.token_hex(16)
-    cfg[DEV_LOCK_SALT_KEY] = salt
-    cfg[DEV_LOCK_HASH_KEY] = _hash_password(password, salt)
-    save_secure_config(cfg)
+    _write_dev_lock_file(salt, _hash_password(password, salt))
 
 
 def verify_dev_password(password: str, config: dict | None = None) -> bool:
-    from sync_app.core.secure_config_loader import load_secure_config
-
-    cfg = config if config is not None else (load_secure_config(None) or {})
-    salt = str(cfg.get(DEV_LOCK_SALT_KEY, ""))
-    expected = str(cfg.get(DEV_LOCK_HASH_KEY, ""))
+    salt, expected = _dev_lock_record(config)
     if not expected or not password:
         return False
     return _hash_password(password, salt) == expected
@@ -63,12 +102,12 @@ def clear_dev_password() -> None:
     """پاک‌کردنِ کاملِ رمزِ دوم — دفعه‌ی بعد که ویرایش زده بشه، دوباره از
     کاربر یه رمزِ دومِ تازه خواسته می‌شه (همون مسیرِ اولین‌بار در
     prompt_unlock)."""
-    from sync_app.core.secure_config_loader import load_secure_config, save_secure_config
-
-    cfg = load_secure_config(None) or {}
-    cfg.pop(DEV_LOCK_HASH_KEY, None)
-    cfg.pop(DEV_LOCK_SALT_KEY, None)
-    save_secure_config(cfg)
+    path = _dev_lock_path()
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+    except OSError:
+        pass
 
 
 def apply_lock_state(root_widget, locked: bool, exclude_names: set | None = None) -> None:

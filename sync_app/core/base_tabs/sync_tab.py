@@ -26,8 +26,9 @@ def resource_path(relative_path):
     return os.path.join(base_path, relative_path)
 
 
-# مسیر واحد فایل لاگ — همان مسیری که sync_utils و اسکریپت‌ها می‌نویسند
-LOG_FILE_PATH = app_path("sync.log")
+def _current_log_path() -> str:
+    """لاگ پروفایلی که الان فعال است، نه مسیری که موقعِ ورودِ ماژول ساخته شده."""
+    return app_path("sync.log")
 
 TAB_LOG_FILTERS = {
     "سفارشات": ["order", "ordersync", "سفارش", "[orders]"],
@@ -169,8 +170,9 @@ class SyncTab(QWidget):
     def refresh_logs(self):
         """بازخوانی لاگ‌ها با مدیریت حالت نبود فایل"""
         try:
-            if os.path.exists(LOG_FILE_PATH):
-                with open(LOG_FILE_PATH, "r", encoding="utf-8") as f:
+            log_path = _current_log_path()
+            if os.path.exists(log_path):
+                with open(log_path, "r", encoding="utf-8") as f:
                     lines = f.readlines()
 
                 filters = self._tab_log_filters()

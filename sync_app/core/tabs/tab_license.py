@@ -38,11 +38,10 @@ def _legacy_license_path() -> str:
 
 
 def license_file_path() -> str:
-    """مسیر ذخیره لایسنس — در AppData تا در EXE قابل نوشتن باشد."""
-    local = os.getenv("LOCALAPPDATA") or os.path.expanduser("~")
-    base = os.path.join(local, "PeechaSync")
-    os.makedirs(base, exist_ok=True)
-    target = os.path.join(base, "license.json")
+    """لایسنس فایل مشترک برنامه است و داخل پروفایل ذخیره نمی‌شود."""
+    from sync_app.core.user_profile import shared_dir
+
+    target = os.path.join(shared_dir(), "license.json")
     if os.path.exists(target):
         return target
 

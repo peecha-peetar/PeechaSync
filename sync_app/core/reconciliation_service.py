@@ -1876,6 +1876,20 @@ def _mark_sepidar_sync_by_map(erp_rows: list[ReconRow], wc_rows: list[ReconRow],
             erp_row.synced = True
 
 
+def _foreign_site_link(kind: str, site_id) -> bool:
+    from sync_app.core.site_ownership import note_blocked_link, site_id_is_foreign
+
+    try:
+        number = int(site_id)
+    except (TypeError, ValueError):
+        return False
+    if number and site_id_is_foreign(kind, number):
+        note_blocked_link()
+        log.warning(f"شناسهٔ #{number} مال پروفایل دیگری است و لینک این پروفایل نشد.")
+        return True
+    return False
+
+
 def _save_sepidar_category_links(pairs: list[tuple[ReconRow, ReconRow]]) -> int:
     from sync_app.core.scripts.sepidar.sepidar_common import load_sepidar_map, save_sepidar_map
 
@@ -1884,7 +1898,7 @@ def _save_sepidar_category_links(pairs: list[tuple[ReconRow, ReconRow]]) -> int:
     for erp, wc in pairs:
         site_id = str(wc.match_key or wc.wc_id or "").strip()
         item_group_id = str(erp.erp_key or "").strip()
-        if not site_id or not item_group_id:
+        if not site_id or not item_group_id or _foreign_site_link("categories", site_id):
             continue
         sepidar_map[site_id] = int(item_group_id)
         saved += 1
@@ -1926,7 +1940,7 @@ def _save_sepidar_product_links(pairs: list[tuple[ReconRow, ReconRow]]) -> int:
     for erp, wc in pairs:
         code = _sepidar_erp_code(erp)
         wc_id = int(wc.wc_id or 0)
-        if not code or not wc_id:
+        if not code or not wc_id or _foreign_site_link("products", wc_id):
             continue
         sepidar_map[code] = wc_id
         site_sku = str(wc.match_key or (wc.extra or {}).get("sku") or "").strip()
@@ -2265,7 +2279,7 @@ def _save_category_links(pairs: list[tuple[ReconRow, ReconRow]]) -> int:
     for erp, wc in pairs:
         code = str(erp.erp_key or "").strip()
         wc_id = int(wc.wc_id or 0)
-        if not code or not wc_id:
+        if not code or not wc_id or _foreign_site_link("categories", wc_id):
             continue
         category_map[code] = wc_id
         saved += 1
@@ -2284,7 +2298,7 @@ def _save_product_links(
     for erp, wc in pairs:
         sku = str(erp.erp_key or "").strip()
         wc_id = int(wc.wc_id or 0)
-        if not sku or not wc_id:
+        if not sku or not wc_id or _foreign_site_link("products", wc_id):
             continue
         product_map[sku] = wc_id
         wc_sku = str(wc.match_key or wc.erp_key or "").strip()
@@ -2316,6 +2330,9 @@ def _save_variation_links(pairs: list[tuple[ReconRow, ReconRow]]) -> int:
     for erp, wc in pairs:
         parent_sku = str(erp.extra.get("parent_sku") or "").strip()
         parent_id = int(wc.extra.get("parent_id") or 0)
+        variation_id = int(wc.wc_id or 0)
+        if _foreign_site_link("products", parent_id) or _foreign_site_link("variations", variation_id):
+            continue
         if parent_sku and parent_id:
             product_map[parent_sku] = parent_id
             site_parent_sku = str(wc.extra.get("parent_sku") or "").strip()
@@ -2590,9 +2607,15 @@ def link_manual_pairs(
         return 0, "نوع نامعتبر."
 
     count = save_link_pairs(entity, pairs, wc_rows=wc_rows)
+    from sync_app.core.site_ownership import take_blocked_links
+
+    blocked = take_blocked_links()
     if count:
         log.info(f"✅ نگاشت {ENTITY_LABELS.get(entity, entity)}: {count} مورد ثبت شد.")
-        return count, f"{count} تطبیق با موفقیت ثبت شد."
+        note = f" {blocked} مورد مال پروفایل دیگری بود و لینک نشد." if blocked else ""
+        return count, f"{count} تطبیق با موفقیت ثبت شد.{note}"
+    if blocked:
+        return 0, "این مورد در پروفایل دیگری لینک شده و به این دیتابیس وصل نشد."
     return 0, "هیچ تطبیقی ذخیره نشد — کلیدها را بررسی کنید."
 
 
@@ -2631,7 +2654,13 @@ def auto_link_all(config: dict, entity: str) -> tuple[int, str]:
         return 0, "نوع نامعتبر."
     count = save_link_pairs(entity, pairs, wc_rows=comparison.wc_rows, config=config)
 
+    from sync_app.core.site_ownership import take_blocked_links
+
+    blocked = take_blocked_links()
     if count:
         log.info(f"🔗 تطبیق خودکار {ENTITY_LABELS.get(entity, entity)}: {count} مورد")
-        return count, f"{count} مورد با کد یکسان به‌صورت خودکار تطبیق شد."
+        note = f" {blocked} مورد مال پروفایل دیگری بود و لینک نشد." if blocked else ""
+        return count, f"{count} مورد با کد یکسان به‌صورت خودکار تطبیق شد.{note}"
+    if blocked:
+        return 0, "موارد هم‌کد مال پروفایل دیگری هستند و لینک نشدند."
     return 0, "تطبیق خودکار انجام نشد."

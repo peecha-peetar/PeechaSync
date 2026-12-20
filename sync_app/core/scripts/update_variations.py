@@ -220,6 +220,16 @@ def _lookup_global_attr_meta(global_ids: dict, erp_label: str):
     norm = normalize_text(erp_label)
     if not norm or not global_ids:
         return None
+    try:
+        from sync_app.core.scripts.Poshakproperties import _load_attr_id_map, _match_key
+
+        mapped = int(_load_attr_id_map().get(_match_key(erp_label)) or 0)
+    except (TypeError, ValueError):
+        mapped = 0
+    if mapped:
+        for meta in global_ids.values():
+            if isinstance(meta, dict) and int(meta.get("id") or 0) == mapped:
+                return meta
     index = _global_attr_index(global_ids)
     if norm in index:
         return index[norm]
@@ -331,6 +341,10 @@ def _fetch_global_attribute_ids(wcapi):
             attr_id = item.get("id")
             slug = _normalize_wc_slug(item.get("slug"))
             if name and attr_id:
+                from sync_app.core.site_ownership import site_id_is_foreign
+
+                if site_id_is_foreign("attributes", int(attr_id)):
+                    continue
                 taxonomy = f"pa_{slug}" if slug else ""
                 result[name] = {
                     "id": int(attr_id),
@@ -409,12 +423,13 @@ def fetch_variations_from_db(
         sale_price_by_poshak_id=sale_map,
         apply_price=_woo_price,
     )
+    _collapse_duplicate_attributes(variations)
     if config:
         variations = [
             v for v in variations
             if is_variation_enabled(str(v.get("sku") or ""), config)
         ]
-        attr_map = build_attr_map_from_variations(variations, size_label, color_label, dim3_label)
+    attr_map = build_attr_map_from_variations(variations, size_label, color_label, dim3_label)
 
     variations, attr_map = _apply_attribute_value_links(variations, attr_map)
     for v in variations:
@@ -422,6 +437,25 @@ def fetch_variations_from_db(
         if sale_sc_id:
             v["_sale_list_active"] = True
     return variations, attr_map
+
+
+def _collapse_duplicate_attributes(variations) -> None:
+    """هر نام ویژگی فقط اولین مقدار را نگه می‌دارد."""
+    from sync_app.core.scripts.Poshakproperties import normalize_text
+
+    for var in variations or []:
+        kept = []
+        seen = set()
+        for attr in var.get("attributes") or []:
+            if not isinstance(attr, dict):
+                continue
+            name = normalize_text(attr.get("name"))
+            option = str(attr.get("option") or "").strip()
+            if not name or not option or name in seen:
+                continue
+            seen.add(name)
+            kept.append(attr)
+        var["attributes"] = kept
 
 
 def _apply_attribute_value_links(variations: list[dict], attr_map: dict) -> tuple[list[dict], dict]:
@@ -592,7 +626,7 @@ def _fetch_parent_attribute_map(wcapi, product_id):
 
 
 def _apply_parent_attribute_ids(variation_list, parent_map, global_ids):
-    """نام attribute از والد بگیر، id نفرست."""
+    """شناسهٔ همان ویژگی‌ای که روی محصول والد نشسته را برای متغیر بفرست."""
     for var in variation_list:
         for attr in var.get("attributes", []):
             norm = normalize_text(attr.get("name"))
@@ -607,20 +641,26 @@ def _apply_parent_attribute_ids(variation_list, parent_map, global_ids):
                 attr["name"] = str(parent.get("name") or attr.get("name") or "").strip()
             elif global_meta:
                 attr["name"] = str(global_meta.get("name") or attr.get("name") or "").strip()
-            if global_meta:
+            parent_id = int(parent["id"]) if parent and parent.get("id") else 0
+            if parent_id:
+                attr["_global_id"] = parent_id
+            elif global_meta and not parent:
                 attr["_global_id"] = int(global_meta["id"])
+            elif parent and not parent_id:
+                attr.pop("_global_id", None)
+            if global_meta:
                 attr["_meta_key"] = str(global_meta.get("meta_key") or "").strip()
                 attr["_term_slug"] = str(attr.get("_term_slug") or attr.get("option") or "").strip()
             attr.pop("id", None)
 
 
 def _attach_global_ids(product_attributes, variation_list, attr_meta_map):
-    """bind با name+option نه id."""
+    """ویژگی والد و متغیر با شناسهٔ global ووکامرس بسته می‌شود."""
     for attr in product_attributes:
         meta = _lookup_global_attr_meta(attr_meta_map, attr.get("name"))
         if meta:
             attr["name"] = _woo_attr_label(meta, str(attr.get("name") or ""))
-            attr.pop("id", None)
+            attr["id"] = int(meta["id"])
 
     for var in variation_list:
         for attr in var.get("attributes", []):
@@ -725,12 +765,22 @@ def _build_product_attributes(attr_map, global_ids=None):
 
 
 def _variation_attributes_name_only(var):
-    """فقط name و option برای واریانت."""
+    """هر ویژگی فقط یک مقدار. مقدار تکراری ووکامرس را به «هر …» برمی‌گرداند."""
     out = []
+    seen = set()
     for attr in var.get("attributes") or []:
         name = str(attr.get("name") or "").strip()
         option = str(attr.get("option") or "").strip()
-        if name and option:
+        gid = attr.get("_global_id")
+        if not option:
+            continue
+        key = int(gid) if gid else name
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        if gid:
+            out.append({"id": int(gid), "option": option})
+        elif name:
             out.append({"name": name, "option": option})
     return out
 
@@ -748,14 +798,17 @@ def _batch_payload_from_var(var, vid=None, config=None, a_code=""):
     if not vid or is_field_enabled(config or {}, "SYNC_FIELD_VARIATION_PRICE"):
         payload["regular_price"] = var.get("regular_price")
     sku = str(var.get("sku") or "").strip()
+    from sync_app.core.sync_utils import site_sku_for_source
+
+    site_sku = site_sku_for_source(sku, config) if sku else ""
     if is_field_enabled(config or {}, "SYNC_FIELD_VARIATION_STOCK"):
         from sync_app.core.stock_mode import resolve_variation_stock_mode, apply_stock_mode_to_payload
         selected_groups = [str(g).strip() for g in (config or {}).get("SELECTED_SUB_GROUPS", []) if str(g).strip()]
         matched_group = next((g for g in selected_groups if str(a_code).startswith(g)), "")
         v_mode = resolve_variation_stock_mode(sku, str(a_code), matched_group, config or {})
         apply_stock_mode_to_payload(payload, v_mode, int(var.get("stock_quantity") or 0))
-    if sku:
-        payload["sku"] = sku
+    if site_sku:
+        payload["sku"] = _VARIATION_SKU_PLAN.get(sku) or site_sku
     if vid:
         payload["id"] = int(vid)
     return _apply_variation_field_rules(payload, var, vid, config)
@@ -806,14 +859,19 @@ def _batch_save_variations(wcapi, product_id, a_code, variations, id_by_sku, con
                 sku = str(item.get("sku") or "").strip()
                 if sku:
                     _index_sku_aliases(merged, sku, vid)
+                    _remember_saved_variation(sku, vid)
                     for alias in _sku_aliases(sku):
                         response_by_sku[alias] = item
                 saved += 1
     return merged, saved, response_by_sku
 
 
-def _bind_failures_from_responses(variations, id_by_sku, response_by_sku):
-    """بررسی bind از پاسخ batch — بدون GET اضافی."""
+def _bind_failures_from_responses(variations, id_by_sku, response_by_sku, *, wcapi=None, product_id=None):
+    """اگر پاسخ batch سایز/رنگ را نشان نداد، خود واریانت از ووکامرس خوانده می‌شود.
+
+    پاسخ batch گاهی attribute را برنمی‌گرداند در حالی که روی واریانت ذخیره شده.
+    بدون این خواندن، برنامه واریانت سالم را ناقص می‌بیند، پاک می‌کند و خطا می‌دهد.
+    """
     failed = []
     for var in variations:
         sku = str(var.get("sku") or "").strip()
@@ -829,6 +887,12 @@ def _bind_failures_from_responses(variations, id_by_sku, response_by_sku):
                     break
         if resp and variation_bind_satisfied(resp, var):
             continue
+        if wcapi is not None and product_id:
+            try:
+                if _verify_variation_bind(wcapi, product_id, vid, var):
+                    continue
+            except Exception as exc:
+                log.warning(f"⚠️ بررسی bind #{vid}: {exc}")
         failed.append((var, vid))
     return failed
 
@@ -849,26 +913,116 @@ def _save_variation_subset(wcapi, product_id, a_code, failed, id_by_sku, *, seri
 
 
 def _sku_aliases(sku):
-    """دو فرمت sku واریانت."""
+    """دو فرمت sku واریانت، به‌علاوهٔ کد سایتِ همین سرور و دیتابیس."""
     sku = str(sku or "").strip()
     if not sku:
         return set()
-    aliases = {sku}
-    m = re.match(r"^(.+)-V(\d+)$", sku, re.IGNORECASE)
-    if m:
-        aliases.add(f"V{m.group(2)}-{m.group(1)}")
-    m2 = re.match(r"^V(\d+)-(.+)$", sku, re.IGNORECASE)
-    if m2:
-        aliases.add(f"{m2.group(2)}-V{m2.group(1)}")
-    return aliases
+    from sync_app.core.sync_utils import erp_code_from_site_sku, site_sku_for_source
+
+    seeds = {sku, erp_code_from_site_sku(sku)}
+    aliases: set[str] = set()
+    for seed in seeds:
+        seed = str(seed or "").strip()
+        if not seed:
+            continue
+        aliases.add(seed)
+        scoped = site_sku_for_source(seed)
+        if scoped:
+            aliases.add(scoped)
+        from sync_app.core.sync_utils import legacy_marked_sku
+
+        legacy = legacy_marked_sku(seed)
+        if legacy:
+            aliases.add(legacy)
+        m = re.match(r"^(.+)-V(\d+)$", seed, re.IGNORECASE)
+        if m:
+            aliases.add(f"V{m.group(2)}-{m.group(1)}")
+            aliases.add(site_sku_for_source(f"V{m.group(2)}-{m.group(1)}"))
+        m2 = re.match(r"^V(\d+)-(.+)$", seed, re.IGNORECASE)
+        if m2:
+            aliases.add(f"{m2.group(2)}-V{m2.group(1)}")
+            aliases.add(site_sku_for_source(f"{m2.group(2)}-V{m2.group(1)}"))
+    return {item for item in aliases if item}
+
+
+_VARIATION_SKU_PLAN: dict[str, str] = {}
 
 
 def _lookup_variation_id(by_sku, sku):
+    planned = _VARIATION_SKU_PLAN.get(str(sku or "").strip())
+    if planned and by_sku.get(planned):
+        return by_sku.get(planned)
     for alias in _sku_aliases(sku):
         vid = by_sku.get(alias)
         if vid:
             return vid
     return None
+
+
+def _plan_variation_skus(wcapi, variations, product_id: int) -> dict[str, str]:
+    """کد متغیرِ این پروفایل. اگر همان کد روی کالای پروفایل دیگر باشد، ‎-1 می‌گیرد."""
+    from sync_app.core.site_ownership import other_variation_site_skus, remembered_variation_sku, site_id_is_foreign
+    from sync_app.core.site_sku_numbering import numbered_site_sku, pick_site_sku
+
+    taken = other_variation_site_skus()
+
+    def _find(candidate: str):
+        if candidate.casefold() in taken:
+            return {"id": -1, "sku": candidate, "_foreign": True}
+
+        def _search():
+            response = wcapi.get(
+                "products",
+                params={"sku": candidate, "status": "any", "per_page": 20, "_fields": "id,sku,type,parent,status"},
+            )
+            data = response.json()
+            if not isinstance(data, list):
+                return None
+            for row in data:
+                if isinstance(row, dict) and str(row.get("sku") or "").strip() == candidate:
+                    return row
+            return None
+
+        try:
+            return wc_call(wcapi, f"جستجوی متغیر {candidate}", _search, retries=1)
+        except Exception:
+            return None
+
+    def _is_other(row):
+        if not isinstance(row, dict) or row.get("_foreign"):
+            return True
+        vid = int(row.get("id") or 0)
+        parent = int(row.get("parent") or 0)
+        if str(row.get("type") or "") == "variation":
+            if parent == int(product_id):
+                return False
+            if site_id_is_foreign("variations", vid) or site_id_is_foreign("products", parent):
+                return True
+            return parent not in (0, int(product_id))
+        return site_id_is_foreign("products", vid)
+
+    plan = {}
+    for var in variations or []:
+        erp_sku = str(var.get("sku") or "").strip()
+        if not erp_sku:
+            continue
+        remembered = remembered_variation_sku(erp_sku)
+        if remembered:
+            plan[erp_sku] = remembered
+            continue
+        chosen, _row = pick_site_sku(erp_sku, _find, _is_other)
+        plan[erp_sku] = chosen or numbered_site_sku(erp_sku, 0)
+        if plan[erp_sku] != erp_sku:
+            log.info(f"ℹ️ متغیر {erp_sku} مال پروفایل دیگری است — روی سایت با کد {plan[erp_sku]} ساخته می‌شود.")
+    return plan
+
+
+def _remember_saved_variation(site_sku: str, variation_id) -> None:
+    from sync_app.core.site_ownership import queue_variation_link
+
+    site = str(site_sku or "").strip()
+    erp = next((key for key, value in _VARIATION_SKU_PLAN.items() if value.casefold() == site.casefold()), site)
+    queue_variation_link(erp, variation_id, site)
 
 
 def _variation_trait_key(attrs_source, *, from_wc: bool = False) -> str:
@@ -943,6 +1097,69 @@ def _fetch_existing_variations_index(wcapi, product_id):
     return by_sku, by_id, by_trait
 
 
+def variation_attributes_need_rebuild(wcapi, product_id, attr_map) -> bool:
+    """فهرست ویژگیِ روی سایت با فهرستِ خوانده‌شده از دیتابیس یکی نیست."""
+    if not product_id or not attr_map:
+        return False
+
+    def _get():
+        response = wcapi.get(
+            f"products/{int(product_id)}",
+            params={"_fields": "attributes"},
+        )
+        data = response.json()
+        if not isinstance(data, dict):
+            raise RuntimeError(f"پاسخ نامعتبر attributes: {data}")
+        return data
+
+    try:
+        data = wc_call(wcapi, f"ویژگی‌های محصول #{product_id}", _get, retries=1)
+    except Exception:
+        return True
+
+    live: dict[str, set[str]] = {}
+    for attr in data.get("attributes") or []:
+        if not isinstance(attr, dict) or not attr.get("variation"):
+            continue
+        name = normalize_text(attr.get("name") or "")
+        if not name:
+            continue
+        live[name] = {
+            normalize_text(opt) for opt in (attr.get("options") or []) if str(opt).strip()
+        }
+    expected: dict[str, set[str]] = {}
+    for name, opts in (attr_map or {}).items():
+        key = normalize_text(name)
+        if not key:
+            continue
+        expected[key] = {normalize_text(opt) for opt in (opts or []) if str(opt).strip()}
+    return live != expected
+
+
+def replace_parent_variation_attributes(wcapi, product_id, a_code, attr_map, global_ids=None, config=None):
+    """ویژگی‌های متغیرِ کالا را دقیقاً برابر فهرست دیتابیس می‌گذارد."""
+    if not product_id or not attr_map:
+        return
+    if global_ids is None:
+        global_ids = _fetch_global_attribute_ids(wcapi)
+    product_attributes = _build_product_attributes(attr_map, global_ids)
+
+    def _put(body={"attributes": product_attributes}):
+        return wcapi.put(f"products/{int(product_id)}", body).json()
+
+    wc_call(
+        wcapi,
+        f"جایگزینی ویژگی‌های {a_code}",
+        _put,
+        retries=2,
+        backoff=(1.0, 2.0),
+    )
+    log.info(
+        f"▸ [{a_code}] ویژگی‌های متغیر برابر دیتابیس شد: "
+        + "، ".join(f"{name} ({len(opts)})" for name, opts in attr_map.items())
+    )
+
+
 def sync_variation_prices_quick(
     wcapi,
     conn,
@@ -954,6 +1171,8 @@ def sync_variation_prices_quick(
     size_label=None,
     color_label=None,
     variations=None,
+    attr_map=None,
+    global_ids=None,
 ):
     """فقط قیمت و موجودی واریانت‌های موجود — بدون bind/حذف/ساخت مجدد.
 
@@ -1067,6 +1286,9 @@ def sync_variation_prices_quick(
                 f"ℹ️ [{a_code}] {skipped_no_change} واریانت تطبیق داشت ولی چیزی برایِ ارسال نبود "
                 "(قیمت/موجودیِ متغیر خاموشه)."
             )
+            replace_parent_variation_attributes(
+                wcapi, product_id, a_code, attr_map, global_ids, config,
+            )
             _prune_orphan_variations(wcapi, product_id, a_code, variations, config=config)
             return skipped_no_change
         log.warning(
@@ -1079,6 +1301,9 @@ def sync_variation_prices_quick(
     result = _batch_variations(wcapi, product_id, body, "قیمت سریع", a_code)
     saved = _count_batch_ok(result, "update") + skipped_no_change
     log.info(f"✅ [{a_code}] قیمت {saved}/{len(updates) + skipped_no_change} واریانت → Woo #{product_id}")
+    replace_parent_variation_attributes(
+        wcapi, product_id, a_code, attr_map, global_ids, config,
+    )
     _prune_orphan_variations(wcapi, product_id, a_code, variations, config=config)
     return saved
 
@@ -1087,6 +1312,7 @@ def _build_variation_bind_body(var, *, bind_mode="name", use_slug_as_option=Fals
     """body مربوط به bind سایز/رنگ."""
     attrs = []
     meta = []
+    seen = set()
     for attr in var.get("attributes", []):
         option = (attr.get("option") or "").strip()
         term_slug = (attr.get("_term_slug") or option).strip()
@@ -1096,6 +1322,10 @@ def _build_variation_bind_body(var, *, bind_mode="name", use_slug_as_option=Fals
         meta_value = term_slug or option
         if not option_value and not meta_value:
             continue
+        key = int(gid) if gid else name
+        if not key or key in seen:
+            continue
+        seen.add(key)
         if bind_mode == "name" and name:
             attrs.append({"name": name, "option": option_value or meta_value})
         elif bind_mode == "id" and gid:
@@ -1150,7 +1380,9 @@ def _build_variation_payload(
 
     sku = str(var.get("sku") or "").strip()
     if sku:
-        payload["sku"] = sku
+        from sync_app.core.sync_utils import site_sku_for_source
+
+        payload["sku"] = _VARIATION_SKU_PLAN.get(sku) or site_sku_for_source(sku)
     if vid:
         payload["id"] = vid
     payload.pop("sale_price", None)
@@ -1509,9 +1741,9 @@ def _batch_variations(wcapi, product_id, body, label, a_code):
 
 
 _BIND_MODES = (
-    ("name", False),
     ("id", False),
     ("id", True),
+    ("name", False),
     ("meta", False),
 )
 
@@ -1530,30 +1762,41 @@ def _save_variation(wcapi, product_id, a_code, var, vid=None, *, bind_mode="name
                 f"products/{product_id}/variations/{int(vid)}", payload
             ).json()
 
-        return wc_call(
+        result = wc_call(
             wcapi,
             f"PUT واریانت {a_code} #{vid}",
             _put,
             retries=_VAR_SAVE_RETRIES,
             backoff=_VAR_SAVE_BACKOFF,
         )
+        if isinstance(result, dict) and result.get("id"):
+            _remember_saved_variation(str(result.get("sku") or payload.get("sku") or ""), result.get("id"))
+        return result
 
     def _post():
         return wcapi.post(f"products/{product_id}/variations", payload).json()
 
-    return wc_call(
+    result = wc_call(
         wcapi,
         f"POST واریانت {a_code}",
         _post,
         retries=_VAR_SAVE_RETRIES,
         backoff=_VAR_SAVE_BACKOFF,
     )
+    if isinstance(result, dict) and result.get("id"):
+        _remember_saved_variation(str(result.get("sku") or payload.get("sku") or ""), result.get("id"))
+    return result
 
 
 def _save_variation_with_bind(wcapi, product_id, a_code, var, vid=None):
-    """چند بار bind رو با روش‌های مختلف امتحان کن."""
+    """یک‌بار با شناسهٔ ویژگی، و اگر پاسخ خالی بود یک‌بار با نامک."""
     last = None
-    for mode, use_slug in _BIND_MODES:
+    has_gid = any(
+        isinstance(a, dict) and a.get("_global_id")
+        for a in (var.get("attributes") or [])
+    )
+    modes = (("id", False), ("id", True)) if has_gid else (("name", False),)
+    for mode, use_slug in modes:
         try:
             result = _save_variation(
                 wcapi,
@@ -1568,10 +1811,8 @@ def _save_variation_with_bind(wcapi, product_id, a_code, var, vid=None):
             if isinstance(result, dict) and variation_bind_satisfied(result, var):
                 return result
             new_vid = int((result or {}).get("id") or vid or 0)
-            if new_vid and mode == "name":
-                verified = _verify_variation_bind(wcapi, product_id, new_vid, var)
-                if verified:
-                    return result
+            if new_vid and _verify_variation_bind(wcapi, product_id, new_vid, var):
+                return result
         except Exception as exc:
             log.warning(f"⚠️ [{a_code}] bind mode={mode} sku={var.get('sku')}: {exc}")
     return last
@@ -1791,7 +2032,29 @@ def _upsert_variations_fast(
     config=None,
 ):
     """PUT/POST تکی + recreate در صورت bind ناموفق."""
+    global _VARIATION_SKU_PLAN
+    from sync_app.core.site_ownership import flush_variation_links
+
     _set_field_config(config)
+    _VARIATION_SKU_PLAN = _plan_variation_skus(wcapi, variations, int(product_id))
+    try:
+        return _upsert_variations_fast_body(
+            wcapi, product_id, variations, a_code,
+            product_attributes=product_attributes, global_ids=global_ids, config=config,
+        )
+    finally:
+        flush_variation_links()
+
+
+def _upsert_variations_fast_body(
+    wcapi,
+    product_id,
+    variations,
+    a_code,
+    product_attributes=None,
+    global_ids=None,
+    config=None,
+):
     total = len(variations)
     _log_step(f"[{a_code}] دریافت واریانت‌های Woo...")
     existing_by_sku, existing_by_id, existing_by_trait = _fetch_existing_variations_index(wcapi, product_id)
@@ -1843,7 +2106,9 @@ def _upsert_variations_fast(
     id_by_sku, batch_saved, batch_responses = _batch_save_variations(
         wcapi, product_id, a_code, variations, existing_by_sku, config=config
     )
-    failed = _bind_failures_from_responses(variations, id_by_sku, batch_responses)
+    failed = _bind_failures_from_responses(
+        variations, id_by_sku, batch_responses, wcapi=wcapi, product_id=product_id
+    )
     if batch_saved >= total and not failed:
         _log_step(f"[{a_code}] ✅ batch — {batch_saved}/{total}")
         return batch_saved or total
@@ -1855,70 +2120,25 @@ def _upsert_variations_fast(
         saved_extra, id_by_sku, _bound_resp = _save_variation_subset(
             wcapi, product_id, a_code, failed, id_by_sku, serial=_VAR_SYNC_SERIAL_ONLY
         )
-        failed = _bind_failures_from_responses(variations, id_by_sku, {})
+        failed = _bind_failures_from_responses(
+            variations, id_by_sku, {}, wcapi=wcapi, product_id=product_id
+        )
         if not failed and (batch_saved + saved_extra) >= total:
             _log_step(f"[{a_code}] ✅ {batch_saved + saved_extra}/{total} واریانت")
             return batch_saved + saved_extra or total
-
-    if failed:
-        for var, vid in failed:
-            if not vid:
-                continue
-            try:
-                _save_variation_with_bind(wcapi, product_id, a_code, var, vid)
-            except Exception as exc:
-                log.warning(f"⚠️ [{a_code}] retry bind #{vid}: {exc}")
-        failed = _bind_failures_from_responses(variations, id_by_sku, {})
 
     if not failed and batch_saved > 0:
         _log_step(f"[{a_code}] ✅ {batch_saved}/{total} واریانت")
         return batch_saved or total
 
-    if len(failed) < total:
+    if failed:
+        if failed[0][1]:
+            _log_bind_debug(wcapi, product_id, failed[0][1], str(failed[0][0].get("sku") or ""))
         skus = [str(v.get("sku") or "?") for v, _ in failed]
-        log.error(f"❌ [{a_code}] bind ناموفق برای: {', '.join(skus)}")
-        return max(batch_saved, total - len(failed))
-
-    all_ids = list(set(existing_by_id.keys()) | set(id_by_sku.values()))
-    log.warning(f"⚠️ [{a_code}] recreate {len(all_ids)} واریانت...")
-    if failed and failed[0][1]:
-        _log_bind_debug(wcapi, product_id, failed[0][1], str(failed[0][0].get("sku") or ""))
-
-    if all_ids:
-        _delete_variations(wcapi, product_id, a_code, all_ids)
-
-    if product_attributes:
-        parent_map = _force_parent_attributes(
-            wcapi, product_id, a_code, product_attributes, config=config
-        )
-        if parent_map and global_ids:
-            _apply_parent_attribute_ids(variations, parent_map, global_ids)
-
-    id_by_sku2, batch_saved2, batch_responses2 = _batch_save_variations(
-        wcapi, product_id, a_code, variations, {}, config=config
-    )
-    failed2 = _bind_failures_from_responses(variations, id_by_sku2, batch_responses2)
-    if not failed2 and batch_saved2 >= total:
-        _log_step(f"[{a_code}] ✅ recreate + batch ({batch_saved2}/{total})")
-        return batch_saved2 or total
-
-    if failed2:
-        saved2, id_by_sku2, _bound2 = _save_variation_subset(
-            wcapi, product_id, a_code, failed2, id_by_sku2, serial=True
-        )
-        failed2 = _bind_failures_from_responses(variations, id_by_sku2, batch_responses2)
-        if not failed2:
-            _log_step(f"[{a_code}] ✅ recreate — {saved2 or batch_saved2}/{total} واریانت")
-            return saved2 or batch_saved2 or total
-
-    if failed2:
-        if variations:
-            _log_variation_payload_sample(a_code, variations[0])
-        skus = [str(v.get("sku") or "?") for v, _ in failed2]
         log.error(f"❌ [{a_code}] bind ناموفق برای: {', '.join(skus)}")
         return 0
 
-    return batch_saved2 or total
+    return batch_saved or total
 
 
 def sync_product_variations(
@@ -1941,6 +2161,17 @@ def sync_product_variations(
             product_map = _load_product_woo_map()
 
         product_id = _resolve_product_id(wcapi, a_code, product_map)
+        from sync_app.core.site_ownership import site_id_is_foreign
+
+        own_product = int((product_map or {}).get(a_code) or 0) == int(product_id or 0)
+        if product_id and site_id_is_foreign("products", product_id) and not own_product:
+            hint = (
+                f"محصول #{product_id} مال پروفایل دیگری است. "
+                "متغیرهای این دیتابیس روی آن نوشته نمی‌شود."
+            )
+            _LAST_VARIATION_FAIL_HINTS[a_code] = hint
+            log.warning(f"⚠️ [{a_code}] {hint}")
+            return False
         if not product_id:
             hint = (
                 f"محصول {a_code} در Woo یافت نشد — "
@@ -2033,6 +2264,22 @@ def sync_product_variations(
         )
         if parent_map:
             _apply_parent_attribute_ids(variations, parent_map, global_ids)
+            parent_bits = [
+                f"{item.get('name')}#{item.get('id') or 0}"
+                f"({len(item.get('options') or [])})"
+                for item in parent_map.values()
+            ]
+            var_bits = []
+            for var in variations:
+                opts = "،".join(
+                    f"{a.get('option')}#{a.get('_global_id') or 0}"
+                    for a in (var.get("attributes") or [])
+                )
+                var_bits.append(f"{var.get('sku')}:{opts}")
+            log.info(
+                f"▸ [{a_code}] ویژگی والد: {', '.join(parent_bits)} | "
+                + " | ".join(var_bits)
+            )
         else:
             hint = (
                 f"ویژگی‌های محصول #{product_id} روی سایت ثبت نشد — "
@@ -2192,7 +2439,13 @@ def _main_prestashop(config, selected_groups, price_col):
                 stats["skipped"] += 1
                 continue
 
-            product_id = _resolve_product_id(api, a_code, product_map)
+            try:
+                product_id = _resolve_product_id(api, a_code, product_map)
+            except RuntimeError as exc:
+                log.warning(f"⚠️ [{a_code}] {exc}")
+                stats["failed"] += 1
+                stats["failed_skus"].append(a_code)
+                continue
             if not product_id:
                 log.warning(f"⚠️ {a_code} ({name}) محصول والد روی پرستاشاپ لینک/پیدا نشد — رد شد.")
                 stats["failed"] += 1
@@ -2203,6 +2456,24 @@ def _main_prestashop(config, selected_groups, price_col):
             skip, cache_entry, changed_parts = should_skip_unchanged(a_code, hash_payload, hash_cache, product_id)
             if force_full_sync:
                 skip = False
+            if skip:
+                try:
+                    from sync_app.core.ps_variation_helper import ps_list_combinations
+
+                    live_refs = {
+                        str(c.get("reference") or "").strip()
+                        for c in ps_list_combinations(config, int(product_id))
+                    }
+                    erp_refs = {str(v.get("sku") or "").strip() for v in erp_variations}
+                    live_refs.discard("")
+                    erp_refs.discard("")
+                    if live_refs != erp_refs:
+                        skip = False
+                        log.info(
+                            f"ℹ️ [{a_code}] ترکیب‌های پرستاشاپ با دیتابیس یکی نیست — دوباره ارسال می‌شود."
+                        )
+                except Exception:
+                    skip = False
             if skip:
                 skipped_unchanged += 1
                 stats["ok"] += 1
@@ -2265,6 +2536,12 @@ def _main_prestashop(config, selected_groups, price_col):
 
 
 def main():
+    from sync_app.core.integrations.erp_provider import catalog_sync_block_reason
+
+    blocked = catalog_sync_block_reason(load_secure_config(None) or {})
+    if blocked:
+        log.error(f"🛑 {blocked}")
+        raise RuntimeError(blocked)
     global _LAST_VARIATION_NETWORK_ERROR
     _LAST_VARIATION_NETWORK_ERROR = ""
     _LAST_VARIATION_FAIL_HINTS.clear()
@@ -2310,6 +2587,18 @@ def main():
             save_wc_attr_cache(global_ids, term_lookup, dim_labels)
 
         product_map = _load_product_woo_map()
+        from sync_app.core.product_woo_map_helper import fetch_live_wc_ids, release_deleted_catalog_links
+
+        article_cursor = conn.cursor()
+        article_cursor.execute("SELECT A_Code FROM Article WHERE LEN(A_Code) >= 4")
+        erp_skus = {str(row[0]).strip() for row in article_cursor.fetchall()}
+        article_cursor.close()
+        live_ids = fetch_live_wc_ids(wcapi, config)
+        released = release_deleted_catalog_links(
+            product_map, erp_skus=erp_skus, live_ids=live_ids,
+        )
+        if released:
+            log.info(f"ℹ️ لینک {len(released)} کالای حذف‌شده از سایت یا دیتابیس برداشته شد.")
 
         if skipped_simple:
             log.info(f"ℹ️ {skipped_simple} محصول ساده (بدون سایز/رنگ) از این مرحله رد شدن — نیازی به واریانت ندارن.")
@@ -2347,17 +2636,25 @@ def main():
                 dim_labels[2] if len(dim_labels) > 2 else "",
                 config=config,
             )
-            quick_saved = sync_variation_prices_quick(
-                wcapi,
-                conn,
-                config,
-                a_code,
-                raw_price,
-                product_map,
-                size_label=dim_labels[0] if dim_labels else None,
-                color_label=dim_labels[1] if len(dim_labels) > 1 else None,
-                variations=erp_variations,
-            )
+            try:
+                quick_saved = sync_variation_prices_quick(
+                    wcapi,
+                    conn,
+                    config,
+                    a_code,
+                    raw_price,
+                    product_map,
+                    size_label=dim_labels[0] if dim_labels else None,
+                    color_label=dim_labels[1] if len(dim_labels) > 1 else None,
+                    variations=erp_variations,
+                    attr_map=attr_map,
+                    global_ids=global_ids,
+                )
+            except RuntimeError as exc:
+                log.warning(f"⚠️ [{a_code}] {exc}")
+                stats["failed"] += 1
+                stats["failed_skus"].append(a_code)
+                continue
             product_id = _resolve_product_id(wcapi, a_code, product_map)
             if quick_saved >= len(erp_variations) and erp_variations:
                 skip_full = True

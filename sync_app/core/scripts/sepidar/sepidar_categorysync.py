@@ -82,11 +82,19 @@ def _reconcile_sepidar_category_map(config: dict) -> dict[int, int]:
     except Exception:
         slug_map = {}
 
+    from sync_app.core.site_ownership import site_id_is_foreign
+
+    erp_to_wc = {
+        erp_id: wc_id
+        for erp_id, wc_id in erp_to_wc.items()
+        if not site_id_is_foreign("categories", wc_id)
+    }
     for slug, entry in slug_map.items():
         erp_id = _sepidar_id_from_slug(slug)
         wc_id = entry.get("id") if isinstance(entry, dict) else None
-        if erp_id is not None and wc_id:
-            erp_to_wc[erp_id] = int(wc_id)
+        if erp_id is None or not wc_id or site_id_is_foreign("categories", wc_id):
+            continue
+        erp_to_wc[erp_id] = int(wc_id)
 
     if erp_to_wc != prior_erp_to_wc:
         save_sepidar_map(_MAP_FILE, {str(wc): erp for erp, wc in erp_to_wc.items()})
@@ -225,6 +233,10 @@ def sync_categories_from_erp(config: dict | None = None) -> dict:
         slug = _sepidar_category_slug(gid)
         payload = _sepidar_category_payload(title, parent_wc_id, slug)
         wc_id = erp_to_wc.get(erp_id_int)
+        from sync_app.core.site_ownership import site_id_is_foreign
+
+        if wc_id and site_id_is_foreign("categories", wc_id):
+            wc_id = None
 
         if wc_id:
             try:
@@ -241,36 +253,49 @@ def sync_categories_from_erp(config: dict | None = None) -> dict:
             continue
 
         existing_id = name_id_map.get(_norm_cat_name(title))
-        if existing_id:
+        if existing_id and not site_id_is_foreign("categories", existing_id):
             _heal_sepidar_category_slug(config, existing_id, title, slug)
             log.info(f"🩹 تطبیق با نام و ترمیمِ slug: '{title}' (ID: {existing_id})")
             erp_to_wc[erp_id_int] = int(existing_id)
             synced_ids.add(gid)
             continue
 
-        try:
-            response = store_rest_json(
-                config, "POST", "products/categories",
-                json_body=payload, label=f"ایجادِ دسته‌یِ '{title}'",
-            )
+        created = False
+        for attempt in range(0, 6):
+            label = title if attempt == 0 else f"{title}-{attempt}"
+            attempt_slug = slug if attempt == 0 else f"{slug}-{attempt}"
+            attempt_payload = _sepidar_category_payload(label, parent_wc_id, attempt_slug)
+            try:
+                response = store_rest_json(
+                    config, "POST", "products/categories",
+                    json_body=attempt_payload, label=f"ایجادِ دسته‌یِ '{label}'",
+                )
+            except Exception as exc:
+                log.error(f"❌ خطایِ APIِ ایجادِ '{label}': {exc}")
+                failed.append(title)
+                break
             new_id = response.get("id") if isinstance(response, dict) else None
-            if new_id:
-                log.info(f"➕ ایجاد شد: '{title}' (ID: {new_id})")
-                erp_to_wc[erp_id_int] = int(new_id)
-                synced_ids.add(gid)
-            else:
-                exists_id = _term_exists_id(response)
+            exists_id = None if new_id else _term_exists_id(response)
+            chosen = int(new_id or exists_id or 0)
+            if chosen and not site_id_is_foreign("categories", chosen):
                 if exists_id:
-                    _heal_sepidar_category_slug(config, exists_id, title, slug)
-                    log.info(f"🔁 دسته موجود بود (term_exists) — ID: {exists_id}، slug ترمیم شد")
-                    erp_to_wc[erp_id_int] = int(exists_id)
-                    synced_ids.add(gid)
+                    _heal_sepidar_category_slug(config, chosen, label, attempt_slug)
+                    log.info(f"🔁 دسته موجود بود (term_exists) — ID: {chosen}، slug ترمیم شد")
+                elif attempt:
+                    log.info(f"ℹ️ دستهٔ «{title}» مال پروفایل دیگری است — دستهٔ جدا «{label}» ساخته شد (ID: {chosen})")
                 else:
-                    error_message = response.get("message", "خطای ناشناخته") if isinstance(response, dict) else str(response)
-                    log.error(f"❌ شکست در ایجادِ '{title}': {error_message}")
-                    failed.append(title)
-        except Exception as exc:
-            log.error(f"❌ خطایِ APIِ ایجادِ '{title}': {exc}")
+                    log.info(f"➕ ایجاد شد: '{label}' (ID: {chosen})")
+                erp_to_wc[erp_id_int] = chosen
+                synced_ids.add(gid)
+                created = True
+                break
+            if attempt == 5:
+                error_message = response.get("message", "خطای ناشناخته") if isinstance(response, dict) else str(response)
+                log.error(f"❌ شکست در ایجادِ '{title}': {error_message}")
+                failed.append(title)
+            else:
+                log.info(f"ℹ️ دستهٔ «{label}» مال پروفایل دیگری است — با نام جدا ساخته می‌شود.")
+        if not created and title not in failed:
             failed.append(title)
 
     save_sepidar_map(_MAP_FILE, {str(wc): erp for erp, wc in erp_to_wc.items()})

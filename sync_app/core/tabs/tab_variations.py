@@ -335,8 +335,8 @@ class VariationsTab(QWidget):
 
         self.variation_link_filter = QComboBox()
         self.variation_link_filter.addItem("همه", "all")
-        self.variation_link_filter.addItem("✅ فقط محصول والدشان لینک است", "linked")
-        self.variation_link_filter.addItem("⭕ فقط محصول والدشان لینک نیست", "unlinked")
+        self.variation_link_filter.addItem("✅ فقط متغیر لینک‌شده", "linked")
+        self.variation_link_filter.addItem("⭕ فقط متغیر لینک‌نشده", "unlinked")
         self.variation_link_filter.setMinimumHeight(36)
         self.variation_link_filter.currentIndexChanged.connect(
             lambda _=0: self._filter_variations(self.variation_search.text())
@@ -552,7 +552,7 @@ class VariationsTab(QWidget):
         self._loading_variations = True
         self.load_progress.setVisible(True)
         self._action_ops.begin("refresh", lock_tabs=False)
-        self._set_variations_status("loading", "⏳ در حال دریافت واریانت‌ها از SQL...")
+        self._set_variations_status("loading", "⏳ در حال دریافت واریانت‌ها از SQL و بررسی لینک روی سایت...")
         if manual:
             log.info("🔄 کاربر: بروزرسانی لیست واریانت‌ها آغاز شد.")
 
@@ -719,12 +719,19 @@ class VariationsTab(QWidget):
         self._begin_variations_load(manual=manual)
 
         def _worker():
-            return self._fetch_variations_from_sql(self.config, selected_groups)
+            rows = self._fetch_variations_from_sql(self.config, selected_groups)
+            from sync_app.core.product_woo_map_helper import refresh_links_against_site
 
-        def _done(rows):
+            released, site_checked = refresh_links_against_site(self.config)
+            return {"rows": rows, "released": released, "site_checked": site_checked}
+
+        def _done(payload):
             if generation != self._variations_load_generation:
                 return
-            self._all_variation_rows = list(rows or [])
+            payload = payload if isinstance(payload, dict) else {"rows": payload}
+            self._link_refresh = payload
+            rows = payload.get("rows") or []
+            self._all_variation_rows = list(rows)
             self._render_variation_list(self._all_variation_rows, selected_groups)
             row_count = len(self._all_variation_rows)
             if manual and row_count > 0:
@@ -740,10 +747,20 @@ class VariationsTab(QWidget):
                 else:
                     from sync_app.core.integrations.erp_provider import erp_provider_label
 
+                    link_refresh = getattr(self, "_link_refresh", {}) or {}
+                    released = link_refresh.get("released") or []
+                    if link_refresh.get("site_checked") is False:
+                        extra = "\n\nسایت بررسی نشد؛ لینک‌های قبلی دست نخورده‌اند."
+                    elif released:
+                        extra = (
+                            f"\n\n{len(released)} کالا روی سایت پیدا نشد و لینک محصول و متغیرهایش برداشته شد."
+                        )
+                    else:
+                        extra = "\n\nلینک‌ها با محصولات موجود روی سایت چک شد."
                     QMessageBox.information(
                         self,
                         "بروزرسانی موفق",
-                        f"{row_count} واریانت از {erp_provider_label(self.config)} بارگذاری شد.",
+                        f"{row_count} واریانت از {erp_provider_label(self.config)} بارگذاری شد.{extra}",
                     )
 
         def _fail(error_msg):
@@ -777,6 +794,9 @@ class VariationsTab(QWidget):
         disabled: set[str],
     ):
         product_map = load_product_woo_map()
+        from sync_app.core.site_ownership import load_our_variation_map
+
+        variation_links = load_our_variation_map()
         from sync_app.core.manual_code import is_manual_code_supported, manual_code_text
         show_manual_code = is_manual_code_supported(self.config)
         last_product = None
@@ -803,7 +823,9 @@ class VariationsTab(QWidget):
                 last_product = product_key
 
             variant_sku = str(row.get("variant_sku") or "")
-            display = self._format_variation_display(row)
+            is_variation_linked = bool(variant_sku) and variant_sku in variation_links
+            link_mark = "✅ " if is_variation_linked else "⭕ "
+            display = link_mark + self._format_variation_display(row)
             item = QListWidgetItem()
             item.setData(Qt.UserRole, variant_sku)
             item.setData(Qt.UserRole + 1, section_kind)
@@ -811,7 +833,7 @@ class VariationsTab(QWidget):
             # کدِ دستیِ کالا هم قابلِ جستجو باشه (فقط برایِ فیلتر، نه نمایش)
             item.setData(Qt.UserRole + 6, f"{display} {row.get('manual_code') or ''}".lower())
             item.setData(Qt.UserRole + 7, display)
-            item.setData(Qt.UserRole + 8, is_parent_linked)
+            item.setData(Qt.UserRole + 8, is_variation_linked)
             if section_kind == "display_only":
                 item.setText(display)
                 item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)

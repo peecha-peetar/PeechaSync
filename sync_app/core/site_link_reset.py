@@ -23,6 +23,10 @@ RESET_FILES = (
     "product_woo_map.platform",
     "product_woo_map_meta.json",
     "category_map.json",
+    "category_images_map.json",
+    "product_images_map.json",
+    "variation_images_map.json",
+    "attribute_value_links.json",
     "attr_id_map.json",
     "sepidar_category_map.json",
     "sepidar_product_map.json",
@@ -43,9 +47,9 @@ _CONFIG_CACHE_KEYS = ("WC_ATTR_CACHE", "WC_PRODUCT_ATTR_FP")
 
 
 def current_site_dir() -> str:
-    from sync_app.core.sync_utils import _site_scope_key, app_dir
+    from sync_app.core.sync_utils import app_dir
 
-    return os.path.join(app_dir(), "sites", _site_scope_key())
+    return app_dir()
 
 
 def list_resettable_files() -> list[str]:

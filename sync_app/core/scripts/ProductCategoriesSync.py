@@ -301,7 +301,8 @@ def _sync_category_name_updates(config, categories_to_sync, code_to_wc_id: dict)
         if not code_key:
             continue
         wc_id = int(active_map.get(code_key) or 0)
-        if not wc_id:
+        if not wc_id or _foreign_category(wc_id):
+            active_map.pop(code_key, None)
             continue
         payload = _category_put_payload(category, active_map, config)
         hash_payload = {"payload": payload, "settings": settings_fingerprint}
@@ -393,11 +394,25 @@ def _all_categories_in_local_map(categories_to_sync, prior):
     return parent_codes.issubset(prior.keys())
 
 
+def _foreign_category(wc_id) -> bool:
+    from sync_app.core.site_ownership import site_id_is_foreign
+
+    try:
+        return site_id_is_foreign("categories", int(wc_id))
+    except (TypeError, ValueError):
+        return False
+
+
 def sync_categories_to_woocommerce(categories_to_sync, config=None):
-    prior = load_category_map()
+    prior = {
+        code: wc_id
+        for code, wc_id in load_category_map().items()
+        if not _foreign_category(wc_id)
+    }
     wanted = _wanted_dejavu_codes(categories_to_sync)
     # فقط از دادهٔ زندهٔ Woo پر می‌شود (نه map قدیمی) تا «روی Woo هست»ِ دروغین نگیریم.
     TEMP_ID_MAP: dict = {}
+    LIVE_SLUG: dict = {}
     DEJAVU_ID_TO_WC_ID_MAP: dict = {}
     failed = []
     update_failed = []
@@ -459,8 +474,10 @@ def sync_categories_to_woocommerce(categories_to_sync, config=None):
             for cat in batch:
                 slug_val = unquote(str(cat.get('slug', '')).lower())
                 code = extract_code_from_wc_slug(slug_val)
-                if code:
-                    TEMP_ID_MAP[code] = cat.get('id')
+                cid = cat.get("id")
+                if code and cid and not _foreign_category(cid) and code not in TEMP_ID_MAP:
+                    TEMP_ID_MAP[code] = cid
+                    LIVE_SLUG[code] = slug_val
                 nkey = _norm_cat_name(cat.get('name'))
                 if nkey and cat.get('id'):
                     NAME_ID_MAP.setdefault(nkey, []).append((int(cat['id']), int(cat.get('parent') or 0)))
@@ -481,6 +498,8 @@ def sync_categories_to_woocommerce(categories_to_sync, config=None):
         name = category.get("name", "")
         code_map = {**prior, **DEJAVU_ID_TO_WC_ID_MAP, **TEMP_ID_MAP}
         data = _category_put_payload(category, code_map, config)
+        if LIVE_SLUG.get(code_key):
+            data["slug"] = LIVE_SLUG[code_key]
 
         wc_id = None
 
@@ -511,8 +530,12 @@ def sync_categories_to_woocommerce(categories_to_sync, config=None):
 
         if not wc_id:
             # تطبیق بر اساس نام: دسته با slug فارسی/متفاوت از قبل روی Woo هست
+            name_candidates = [
+                pair for pair in (NAME_ID_MAP.get(_norm_cat_name(name)) or [])
+                if not _foreign_category(pair[0])
+            ]
             existing_id = _pick_name_match(
-                NAME_ID_MAP.get(_norm_cat_name(name)) or [],
+                name_candidates,
                 code_key=code_key,
                 expected_parent=_expected_parent_wc_id(category, code_map),
                 claimed_by_code={**TEMP_ID_MAP, **DEJAVU_ID_TO_WC_ID_MAP},
@@ -523,46 +546,61 @@ def sync_categories_to_woocommerce(categories_to_sync, config=None):
                 log.info(f"🩹 تطبیق با نام و ترمیم slug: '{name}' (ID: {wc_id})")
                 TEMP_ID_MAP[code_key] = wc_id
             else:
-                try:
+                created_id = None
+                for attempt in range(0, 6):
+                    label = name if attempt == 0 else f"{name}-{attempt}"
+                    slug = category.get("slug") if attempt == 0 else f"{category.get('slug')}-{attempt}"
                     full_payload = _category_put_payload(category, code_map, is_create=True)
+                    full_payload["name"] = label
+                    full_payload["slug"] = slug
+                    try:
+                        def _create(payload=full_payload, cat_name=label):
+                            return store_rest_json(
+                                config,
+                                "POST",
+                                "products/categories",
+                                json_body=payload,
+                                label=f"ایجاد دسته '{cat_name}'",
+                            )
 
-                    def _create(payload=full_payload, cat_name=name):
-                        return store_rest_json(
-                            config,
-                            "POST",
-                            "products/categories",
-                            json_body=payload,
-                            label=f"ایجاد دسته '{cat_name}'",
-                        )
-
-                    wc_response = wc_call_config(config, f"ایجاد دسته '{name}'", _create)
-                    wc_id = wc_response.get('id') if isinstance(wc_response, dict) else None
-                    if wc_id:
-                        log.info(f"➕ ایجاد شد: '{name}' (ID: {wc_id})")
-                        TEMP_ID_MAP[code_key] = wc_id
-                    else:
-                        # دسته با همین نام قبلاً هست (term_exists) → از ID موجود استفاده کن
-                        exists_id = _term_exists_id(wc_response)
-                        if exists_id:
-                            wc_id = exists_id
-                            _heal_slug(wc_id)
+                        wc_response = wc_call_config(config, f"ایجاد دسته '{label}'", _create)
+                    except Exception as e:
+                        last_error = str(e)
+                        log.error(f"❌ خطای API در ایجاد '{label}': {e}")
+                        failed.append(name)
+                        break
+                    new_id = wc_response.get("id") if isinstance(wc_response, dict) else None
+                    if new_id and not _foreign_category(new_id):
+                        created_id = int(new_id)
+                        LIVE_SLUG[code_key] = slug
+                        if attempt:
                             log.info(
-                                f"🔁 دسته موجود بود (term_exists) — ID: {wc_id}، slug ترمیم شد"
+                                f"ℹ️ دستهٔ «{name}» مال پروفایل دیگری است — "
+                                f"دستهٔ جدا «{label}» ساخته شد (ID: {created_id})"
                             )
-                            TEMP_ID_MAP[code_key] = wc_id
                         else:
-                            error_message = (
-                                wc_response.get('message', 'خطای ناشناخته')
-                                if isinstance(wc_response, dict) else str(wc_response)
-                            )
-                            log.error(f"❌ شکست در ایجاد '{name}': {error_message}")
-                            failed.append(name)
-                            continue
-                except Exception as e:
-                    last_error = str(e)
-                    log.error(f"❌ خطای API در ایجاد '{name}': {e}")
-                    failed.append(name)
+                            log.info(f"➕ ایجاد شد: '{label}' (ID: {created_id})")
+                        break
+                    exists_id = _term_exists_id(wc_response)
+                    if exists_id and not _foreign_category(exists_id):
+                        created_id = int(exists_id)
+                        _heal_slug(created_id)
+                        LIVE_SLUG[code_key] = str(category.get("slug") or slug)
+                        log.info(f"🔁 دسته موجود بود (term_exists) — ID: {created_id}، slug ترمیم شد")
+                        break
+                    if attempt == 5:
+                        error_message = (
+                            wc_response.get("message", "خطای ناشناخته")
+                            if isinstance(wc_response, dict) else str(wc_response)
+                        )
+                        log.error(f"❌ شکست در ایجاد '{name}': {error_message}")
+                        failed.append(name)
+                    else:
+                        log.info(f"ℹ️ دستهٔ «{label}» مال پروفایل دیگری است — با نام جدا ساخته می‌شود.")
+                if not created_id:
                     continue
+                wc_id = created_id
+                TEMP_ID_MAP[code_key] = wc_id
 
         if wc_id:
             DEJAVU_ID_TO_WC_ID_MAP[code_key] = int(wc_id)
@@ -605,6 +643,12 @@ def sync_categories_to_woocommerce(categories_to_sync, config=None):
 # ---------------------------------------------------------
 def main():
     log.info("▶️ شروع همگام‌سازی دسته‌بندی‌های محصول...")
+    from sync_app.core.integrations.erp_provider import catalog_sync_block_reason
+
+    blocked = catalog_sync_block_reason(load_secure_config(None) or {})
+    if blocked:
+        log.error(f"🛑 {blocked}")
+        raise RuntimeError(blocked)
 
     # توجه: ماژول تنظیمات تو قبلاً با امضای load_secure_config(None) استفاده می‌شود
     # اینجا هم سازگار با آن فراخوانی می‌کنیم

@@ -21,9 +21,10 @@ def _base_paths():
     try:
         from sync_app.core.user_profile import get_current_profile_id, profile_dir
 
-        pid = get_current_profile_id()
-        if pid:
-            paths.append(profile_dir(pid))
+        pid = get_current_profile_id() or "default"
+        profile_path = profile_dir(pid)
+        if profile_path:
+            paths.append(profile_path)
     except Exception:
         pass
 
@@ -61,15 +62,6 @@ def _candidate_pairs():
     # نمی‌زدیم و load_secure_config بی‌صدا {} برمی‌گردوند — یعنی تنظیماتی
     # که واقعاً وجود داشتن، «گم‌شده» به نظر می‌رسیدن (و با نصبِ نسخه‌ی جدید
     # که پوشه‌ی نصب رو بازنویسی می‌کنه، واقعاً از بین می‌رفتن).
-    try:
-        from sync_app.core.user_profile import get_current_profile_id, ensure_profile_dir
-
-        pid = get_current_profile_id()
-        if pid:
-            ensure_profile_dir(pid)
-    except Exception:
-        pass
-
     pairs = []
     for base in _base_paths():
         pairs.append((
@@ -95,6 +87,15 @@ def _migrate_to_profile_if_needed(key_file: str, config_file: str, log=None):
         return key_file, config_file
 
     base = profile_dir(pid)
+    if not base:
+        return key_file, config_file
+    try:
+        from sync_app.core.user_profile import shared_dir
+
+        if os.path.normpath(base) == os.path.normpath(shared_dir()):
+            return key_file, config_file
+    except Exception:
+        pass
     target_key = os.path.join(base, "sync_key.key")
     target_config = os.path.join(base, "secure_config.bin")
 
@@ -129,6 +130,21 @@ def _write_key(path, key):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as key_file:
         key_file.write(key)
+
+
+def _read_encrypted_config(config_file, key_file) -> dict:
+    if not config_file or not key_file:
+        return {}
+    if not os.path.isfile(config_file) or not os.path.isfile(key_file):
+        return {}
+    try:
+        fernet = Fernet(_read_key(key_file))
+        with open(config_file, "rb") as file:
+            decrypted = fernet.decrypt(file.read())
+        data = json.loads(decrypted.decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
 
 def _get_encryption_key(preferred_key_path):
@@ -186,7 +202,27 @@ def save_secure_config(config_dict):
     preferred_config = data.pop("_CONFIG_PATH", None)
     preferred_key = data.pop("_KEY_PATH", None)
 
-    if preferred_config and preferred_key:
+    shop = ""
+    try:
+        from sync_app.core.user_profile import (
+            ensure_shop_folder,
+            get_current_profile_id,
+            profile_dir,
+            provisional_name_held,
+        )
+
+        pid = get_current_profile_id() or "default"
+        shop = ensure_shop_folder(pid, data, finalize=not provisional_name_held()) or profile_dir(pid)
+    except Exception:
+        shop = ""
+    if not shop:
+        return
+
+    shop_name = os.path.basename(os.path.dirname(shop)) if shop and os.path.basename(os.path.dirname(shop)) == "_profiles" else (os.path.basename(shop) if shop else "")
+    if shop and shop_name not in {"shared", "default", "profiles"}:
+        key_file = os.path.join(shop, "sync_key.key")
+        config_file = os.path.join(shop, "secure_config.bin")
+    elif preferred_config and preferred_key:
         key_file = preferred_key
         config_file = preferred_config
     else:
@@ -218,6 +254,15 @@ def save_secure_config(config_dict):
         raise
     except Exception:
         pass  # اگه خودِ همین چک خطا داد، نذار جلوی ذخیره‌ی معمولی رو بگیره
+
+    # فهرست پروفایل‌ها (CONFIG_PRESETS) فقط وقتی عوض می‌شود که خودِ ذخیره
+    # یک لیست فرستاده باشد. ذخیرهٔ ناقص که این کلید را ندارد، فهرست را پاک نمی‌کند.
+    on_disk = _read_encrypted_config(config_file, key_file)
+    disk_presets = on_disk.get("CONFIG_PRESETS") if isinstance(on_disk, dict) else None
+    if isinstance(disk_presets, list) and disk_presets and not isinstance(data.get("CONFIG_PRESETS"), list):
+        data["CONFIG_PRESETS"] = disk_presets
+        if not str(data.get("ACTIVE_CONFIG_PRESET_ID") or "").strip():
+            data["ACTIVE_CONFIG_PRESET_ID"] = on_disk.get("ACTIVE_CONFIG_PRESET_ID") or ""
 
     # --- پشتیبان‌گیری خودکار (بعد از حادثه‌ی قبلی، برای اطمینان بیشتر) ---
     # قبل از رونویسی فایل فعلی، یه کپی از حالت الان (قبل از تغییر) با
